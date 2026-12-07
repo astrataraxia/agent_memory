@@ -1,0 +1,289 @@
+pub mod query;
+pub mod writer;
+
+use crate::domain::{AgentStat, DbStats};
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCHEMA_VERSION: i32 = 2;
+
+pub struct Storage {
+    conn: Connection,
+    db_path: PathBuf,
+}
+
+impl Storage {
+    pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create database directory {}", parent.display())
+                })?;
+            }
+        }
+
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("failed to open SQLite database {}", db_path.display()))?;
+
+        configure_connection(&conn)?;
+        migrate(&conn)?;
+
+        Ok(Self {
+            conn,
+            db_path: db_path.to_path_buf(),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("failed to open in-memory SQLite DB")?;
+        configure_connection(&conn)?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn,
+            db_path: PathBuf::from(":memory:"),
+        })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn delete_session(&mut self, session_id: &str, exclude: bool, reason: Option<&str>) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let deleted_events = tx.execute(
+            "DELETE FROM events WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM ingest_cursors WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        if exclude {
+            let now = unix_now_string();
+            tx.execute(
+                "INSERT OR REPLACE INTO excluded_sessions (session_id, reason, excluded_at)
+                 VALUES (?1, ?2, ?3)",
+                params![session_id, reason.unwrap_or("user_deleted"), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted_events)
+    }
+
+    pub fn unexclude_session(&mut self, session_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM excluded_sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_synced_data(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM events", [])?;
+        tx.execute("DELETE FROM sessions", [])?;
+        tx.execute("DELETE FROM ingest_cursors", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn optimize_fts(&mut self, vacuum: bool) -> Result<()> {
+        self.conn
+            .execute("INSERT INTO events_fts(events_fts) VALUES('optimize')", [])
+            .context("failed to optimize FTS5 index")?;
+        if vacuum {
+            self.conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+                .context("failed to checkpoint WAL and vacuum database")?;
+        }
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<DbStats> {
+        let session_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let event_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        let excluded_session_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM excluded_sessions", [], |r| r.get(0))?;
+        let cursor_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM ingest_cursors", [], |r| r.get(0))?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT s.source_agent,
+                    COUNT(DISTINCT s.session_id) AS sessions,
+                    COUNT(e.id) AS events
+             FROM sessions s
+             LEFT JOIN events e ON e.session_id = s.session_id
+             GROUP BY s.source_agent
+             ORDER BY events DESC",
+        )?;
+
+        let agents = stmt
+            .query_map([], |row| {
+                Ok(AgentStat {
+                    source_agent: row.get(0)?,
+                    sessions: row.get(1)?,
+                    events: row.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let db_size_bytes = fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+
+        Ok(DbStats {
+            db_path: self.db_path.display().to_string(),
+            db_size_bytes,
+            session_count,
+            event_count,
+            excluded_session_count,
+            cursor_count,
+            agents,
+        })
+    }
+}
+
+fn configure_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA cache_size = -16000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA foreign_keys = ON;
+        ",
+    )
+    .context("failed to apply SQLite PRAGMA settings")?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    if version < 1 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id        TEXT PRIMARY KEY,
+                source_agent      TEXT NOT NULL,
+                session_kind      TEXT NOT NULL DEFAULT 'user',
+                parent_session_id TEXT,
+                project_path      TEXT,
+                title             TEXT,
+                started_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(source_agent, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(session_kind, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+
+            CREATE TABLE IF NOT EXISTS events (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id    TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                external_id   TEXT NOT NULL UNIQUE,
+                seq           INTEGER NOT NULL,
+                timestamp     TEXT NOT NULL,
+                role          TEXT NOT NULL,
+                event_type    TEXT NOT NULL,
+                tool_name     TEXT,
+                content       TEXT NOT NULL,
+                content_size  INTEGER NOT NULL,
+                truncated     INTEGER NOT NULL DEFAULT 0,
+                source_file   TEXT,
+                source_line   INTEGER,
+                metadata_json TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_role_type ON events(role, event_type);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+                content,
+                content='events',
+                content_rowid='id',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+                INSERT INTO events_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+                INSERT INTO events_fts(events_fts, rowid, content) VALUES ('delete', old.id, old.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE OF content ON events BEGIN
+                INSERT INTO events_fts(events_fts, rowid, content) VALUES ('delete', old.id, old.content);
+                INSERT INTO events_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+
+            CREATE TABLE IF NOT EXISTS ingest_cursors (
+                file_path     TEXT PRIMARY KEY,
+                source_agent  TEXT NOT NULL,
+                session_id    TEXT,
+                byte_offset   INTEGER NOT NULL,
+                line_number   INTEGER NOT NULL,
+                file_mtime_ms INTEGER NOT NULL,
+                file_size     INTEGER NOT NULL,
+                updated_at    TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_cursors_session ON ingest_cursors(session_id);
+
+            CREATE TABLE IF NOT EXISTS excluded_sessions (
+                session_id    TEXT PRIMARY KEY,
+                reason        TEXT,
+                excluded_at   TEXT NOT NULL
+            );
+            ",
+        )
+        .context("failed to execute initial SQLite schema migration")?;
+    } else if version == 1 {
+        conn.execute_batch(
+            "
+            ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'user';
+            ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;
+            CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(session_kind, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+            ",
+        )
+        .context("failed to migrate SQLite schema from v1 to v2")?;
+    }
+
+    conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])?;
+    Ok(())
+}
+
+pub fn unix_now_string() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs.to_string()
+}

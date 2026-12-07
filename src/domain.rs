@@ -1,0 +1,296 @@
+use anyhow::{anyhow, Error};
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    User,
+    Subagent,
+}
+
+impl SessionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionKind::User => "user",
+            SessionKind::Subagent => "subagent",
+        }
+    }
+}
+
+impl FromStr for SessionKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(SessionKind::User),
+            "subagent" => Ok(SessionKind::Subagent),
+            other => Err(anyhow!("invalid session_kind '{}'; expected 'user' or 'subagent'", other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+    System,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+            Role::System => "system",
+        }
+    }
+}
+
+impl FromStr for Role {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(Role::User),
+            "assistant" => Ok(Role::Assistant),
+            "tool" => Ok(Role::Tool),
+            "system" => Ok(Role::System),
+            other => Err(anyhow!(
+                "invalid role '{}'; expected one of: user, assistant, tool, system",
+                other
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventType {
+    Message,
+    ToolCall,
+    ToolResult,
+}
+
+impl EventType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EventType::Message => "message",
+            EventType::ToolCall => "tool_call",
+            EventType::ToolResult => "tool_result",
+        }
+    }
+}
+
+impl FromStr for EventType {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "message" => Ok(EventType::Message),
+            "tool_call" => Ok(EventType::ToolCall),
+            "tool_result" => Ok(EventType::ToolResult),
+            other => Err(anyhow!(
+                "invalid event_type '{}'; expected one of: message, tool_call, tool_result",
+                other
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub source_agent: String,
+    pub session_kind: Option<SessionKind>,
+    pub parent_session_id: Option<String>,
+    pub project_path: Option<String>,
+    pub title: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventInput {
+    pub session_id: String,
+    pub external_id: String,
+    pub seq: i64,
+    pub timestamp: String,
+    pub role: Role,
+    pub event_type: EventType,
+    pub tool_name: Option<String>,
+    pub content: String,
+    pub content_size: i64,
+    pub truncated: bool,
+    pub source_file: Option<String>,
+    pub source_line: Option<i64>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventRow {
+    pub id: i64,
+    pub session_id: String,
+    pub source_agent: String,
+    pub external_id: String,
+    pub seq: i64,
+    pub timestamp: String,
+    pub role: String,
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    pub content: String,
+    pub content_size: i64,
+    pub truncated: bool,
+    pub source_file: Option<String>,
+    pub source_line: Option<i64>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    #[default]
+    Relevance,
+    Recent,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    pub query: String,
+    pub source_agent: Option<String>,
+    pub project: Option<String>,
+    pub session_id: Option<String>,
+    pub role: Option<Role>,
+    pub event_type: Option<EventType>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub include_subagents: bool,
+    pub max_per_session: Option<usize>,
+    pub sort: SortOrder,
+    pub limit: usize,
+}
+
+impl Default for SearchQuery {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            source_agent: None,
+            project: None,
+            session_id: None,
+            role: None,
+            event_type: None,
+            date_from: None,
+            date_to: None,
+            include_subagents: true,
+            max_per_session: None,
+            sort: SortOrder::default(),
+            limit: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub event_id: i64,
+    pub session_id: String,
+    pub source_agent: String,
+    pub session_kind: SessionKind,
+    pub parent_session_id: Option<String>,
+    pub session_title: Option<String>,
+    pub project_path: Option<String>,
+    pub timestamp: String,
+    pub role: String,
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    pub snippet: String,
+    pub truncated: bool,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub source_agent: String,
+    pub session_kind: SessionKind,
+    pub parent_session_id: Option<String>,
+    pub project_path: Option<String>,
+    pub title: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+    pub event_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionContextResult {
+    pub anchor_event_id: i64,
+    pub session: SessionSummary,
+    pub events: Vec<ContextEvent>,
+    pub truncated_by_budget: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextEvent {
+    pub id: i64,
+    pub seq: i64,
+    pub timestamp: String,
+    pub role: String,
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    pub content: String,
+    pub is_anchor: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventDetailResult {
+    pub id: i64,
+    pub session_id: String,
+    pub source_agent: String,
+    pub seq: i64,
+    pub timestamp: String,
+    pub role: String,
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    pub content: String,
+    pub total_chars: usize,
+    pub offset: usize,
+    pub returned_chars: usize,
+    pub has_more: bool,
+    pub truncated_in_db: bool,
+    pub loaded_from_source: bool,
+    pub source_file: Option<String>,
+    pub source_line: Option<i64>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStat {
+    pub source_agent: String,
+    pub sessions: i64,
+    pub events: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbStats {
+    pub db_path: String,
+    pub db_size_bytes: u64,
+    pub session_count: i64,
+    pub event_count: i64,
+    pub excluded_session_count: i64,
+    pub cursor_count: i64,
+    pub agents: Vec<AgentStat>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub files_scanned: usize,
+    pub files_synced: usize,
+    pub events_inserted: usize,
+    pub events_skipped: usize,
+    pub remaining_files: usize,
+    pub elapsed_ms: u128,
+    pub budget_reached: bool,
+}
