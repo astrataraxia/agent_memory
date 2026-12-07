@@ -1,0 +1,196 @@
+pub mod tools;
+
+use crate::config::Config;
+use crate::ingest;
+use crate::mcp::tools::SyncCoordinator;
+use crate::storage::Storage;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, BufWriter, Write};
+use std::sync::Arc;
+use std::thread;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+pub fn run_stdio_server(cfg: Config) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let coordinator = Arc::new(SyncCoordinator::new(true));
+
+    let bg_cfg = cfg.clone();
+    let bg_coord = Arc::clone(&coordinator);
+    thread::spawn(move || {
+        match Storage::open(&bg_cfg.db_path) {
+            Ok(mut bg_storage) => {
+                let adapters = ingest::default_adapters(&bg_cfg);
+                match ingest::sync_all(&mut bg_storage, &adapters, &bg_cfg, None) {
+                    Ok(report) => {
+                        if report.events_inserted >= 200 || report.files_synced >= 5 {
+                            let _ = bg_storage.optimize_fts(false);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[agent-memory] background catch-up sync error: {}", err);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[agent-memory] background storage open error: {}", err);
+            }
+        }
+        bg_coord.mark_finished();
+    });
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("[agent-memory] stdin read error: {}", err);
+                break;
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = json_rpc_error(Value::Null, -32700, &format!("Parse error: {}", err));
+                write_json_line(&mut out, &resp)?;
+                continue;
+            }
+        };
+
+        if let Some(resp) = handle_request_with_coordinator(&mut storage, &cfg, &coordinator, &req)
+        {
+            write_json_line(&mut out, &resp)?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn handle_request(storage: &mut Storage, cfg: &Config, req: &Value) -> Option<Value> {
+    let coordinator = SyncCoordinator::new(false);
+    handle_request_with_coordinator(storage, cfg, &coordinator, req)
+}
+
+pub fn handle_request_with_coordinator(
+    storage: &mut Storage,
+    cfg: &Config,
+    coordinator: &SyncCoordinator,
+    req: &Value,
+) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    let is_notification = id.is_none();
+
+    match method {
+        "initialize" => {
+            let client_version = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION);
+            let result = json!({
+                "protocolVersion": client_version,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "agent-memory",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            });
+            Some(json_rpc_result(id.unwrap_or(Value::Null), result))
+        }
+        "notifications/initialized" | "notifications/cancelled" => None,
+        "ping" => Some(json_rpc_result(id.unwrap_or(Value::Null), json!({}))),
+        "tools/list" => {
+            let result = json!({
+                "tools": tools::tool_definitions()
+            });
+            Some(json_rpc_result(id.unwrap_or(Value::Null), result))
+        }
+        "tools/call" => {
+            let req_id = id.unwrap_or(Value::Null);
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(json_rpc_error(req_id, -32602, "Missing tool name"));
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+            match tools::call_tool_with_coordinator(storage, cfg, coordinator, name, &args) {
+                Ok(payload) => {
+                    let text = serde_json::to_string_pretty(&payload)
+                        .unwrap_or_else(|_| payload.to_string());
+                    let result = json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": text
+                            }
+                        ],
+                        "isError": false
+                    });
+                    Some(json_rpc_result(req_id, result))
+                }
+                Err(err) => {
+                    let result = json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": format!("Error: {}", err)
+                            }
+                        ],
+                        "isError": true
+                    });
+                    Some(json_rpc_result(req_id, result))
+                }
+            }
+        }
+        other => {
+            if is_notification {
+                None
+            } else {
+                Some(json_rpc_error(
+                    id.unwrap_or(Value::Null),
+                    -32601,
+                    &format!("Method not found: {}", other),
+                ))
+            }
+        }
+    }
+}
+
+fn json_rpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn write_json_line<W: Write>(out: &mut W, value: &Value) -> Result<()> {
+    serde_json::to_writer(&mut *out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
