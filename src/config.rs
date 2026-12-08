@@ -30,32 +30,46 @@ pub struct Config {
 
 impl Config {
     pub fn load(db_override: Option<PathBuf>, antigravity_override: Option<PathBuf>) -> Result<Self> {
-        let file_cfg = load_file_config()?;
+        Self::load_with_env(db_override, antigravity_override, |key| env::var(key).ok())
+    }
+
+    fn load_with_env<F>(
+        db_override: Option<PathBuf>,
+        antigravity_override: Option<PathBuf>,
+        get_env: F,
+    ) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let cfg_path = get_env("AGENT_MEMORY_CONFIG")
+            .map(PathBuf::from)
+            .or_else(default_config_path_without_env);
+        let file_cfg = match cfg_path {
+            Some(path) => load_file_config_from(&path)?,
+            None => FileConfig::default(),
+        };
 
         let db_path = db_override
-            .or_else(|| env::var_os("AGENT_MEMORY_DB").map(PathBuf::from))
+            .or_else(|| get_env("AGENT_MEMORY_DB").map(PathBuf::from))
             .or(file_cfg.db_path)
             .unwrap_or_else(default_db_path);
 
         let antigravity_home = antigravity_override
-            .or_else(|| env::var_os("ANTIGRAVITY_HOME").map(PathBuf::from))
+            .or_else(|| get_env("ANTIGRAVITY_HOME").map(PathBuf::from))
             .or(file_cfg.antigravity_home)
             .unwrap_or_else(default_antigravity_home);
 
-        let max_tool_result_bytes = env::var("AGENT_MEMORY_MAX_TOOL_BYTES")
-            .ok()
+        let max_tool_result_bytes = get_env("AGENT_MEMORY_MAX_TOOL_BYTES")
             .and_then(|v| v.parse::<usize>().ok())
             .or(file_cfg.max_tool_result_bytes)
             .unwrap_or(DEFAULT_MAX_TOOL_RESULT_BYTES);
 
-        let lazy_sync_budget_ms = env::var("AGENT_MEMORY_SYNC_BUDGET_MS")
-            .ok()
+        let lazy_sync_budget_ms = get_env("AGENT_MEMORY_SYNC_BUDGET_MS")
             .and_then(|v| v.parse::<u64>().ok())
             .or(file_cfg.lazy_sync_budget_ms)
             .unwrap_or(DEFAULT_LAZY_SYNC_BUDGET_MS);
 
-        let redact_secrets = env::var("AGENT_MEMORY_REDACT_SECRETS")
-            .ok()
+        let redact_secrets = get_env("AGENT_MEMORY_REDACT_SECRETS")
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .or(file_cfg.redact_secrets)
             .unwrap_or(true);
@@ -102,6 +116,10 @@ pub fn default_config_path() -> Option<PathBuf> {
     if let Some(p) = env::var_os("AGENT_MEMORY_CONFIG") {
         return Some(PathBuf::from(p));
     }
+    default_config_path_without_env()
+}
+
+fn default_config_path_without_env() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("agent-memory").join("config.toml"))
 }
 
@@ -111,13 +129,6 @@ pub fn default_antigravity_home() -> PathBuf {
     } else {
         PathBuf::from(".gemini").join("antigravity")
     }
-}
-
-fn load_file_config() -> Result<FileConfig> {
-    let Some(path) = default_config_path() else {
-        return Ok(FileConfig::default());
-    };
-    load_file_config_from(&path)
 }
 
 fn load_file_config_from(path: &Path) -> Result<FileConfig> {
@@ -174,5 +185,81 @@ exclude_sessions = ["sess-a", "sess-b"]
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, "max_tool_result_bytes = [not_a_number").unwrap();
         assert!(load_file_config_from(f.path()).is_err());
+    }
+
+    #[test]
+    fn load_precedence_cli_over_env_over_file_over_defaults() {
+        use std::collections::HashMap;
+
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            r#"
+db_path = "file_db.sqlite"
+antigravity_home = "file_ag"
+max_tool_result_bytes = 2048
+lazy_sync_budget_ms = 2222
+redact_secrets = false
+exclude_sessions = ["s1"]
+"#
+        )
+        .unwrap();
+
+        let cfg_path = f.path().to_string_lossy().into_owned();
+
+        // 1. File values used when env/CLI absent
+        let env_file: HashMap<&str, String> =
+            HashMap::from([("AGENT_MEMORY_CONFIG", cfg_path.clone())]);
+        let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
+        assert_eq!(c1.db_path, PathBuf::from("file_db.sqlite"));
+        assert_eq!(c1.antigravity_home, PathBuf::from("file_ag"));
+        assert_eq!(c1.max_tool_result_bytes, 2048);
+        assert_eq!(c1.lazy_sync_budget_ms, 2222);
+        assert!(!c1.redact_secrets);
+        assert!(c1.exclude_sessions.contains("s1"));
+
+        // 2. Env overrides file; invalid numbers fall back to file
+        let env_override: HashMap<&str, String> = HashMap::from([
+            ("AGENT_MEMORY_CONFIG", cfg_path.clone()),
+            ("AGENT_MEMORY_DB", "env_db.sqlite".into()),
+            ("ANTIGRAVITY_HOME", "env_ag".into()),
+            ("AGENT_MEMORY_MAX_TOOL_BYTES", "not_a_num".into()),
+            ("AGENT_MEMORY_SYNC_BUDGET_MS", "4500".into()),
+            ("AGENT_MEMORY_REDACT_SECRETS", "true".into()),
+        ]);
+        let c2 = Config::load_with_env(None, None, |k| env_override.get(k).cloned()).unwrap();
+        assert_eq!(c2.db_path, PathBuf::from("env_db.sqlite"));
+        assert_eq!(c2.antigravity_home, PathBuf::from("env_ag"));
+        assert_eq!(c2.max_tool_result_bytes, 2048);
+        assert_eq!(c2.lazy_sync_budget_ms, 4500);
+        assert!(c2.redact_secrets);
+
+        // 3. CLI overrides env; redact_secrets false variants ("0", "false", "no")
+        for falsy in ["0", "FALSE", "no"] {
+            let env_falsy: HashMap<&str, String> = HashMap::from([
+                ("AGENT_MEMORY_CONFIG", "non_existent_cfg_999.toml".into()),
+                ("AGENT_MEMORY_DB", "env_db.sqlite".into()),
+                ("AGENT_MEMORY_REDACT_SECRETS", falsy.into()),
+            ]);
+            let c3 = Config::load_with_env(
+                Some(PathBuf::from("cli_db.sqlite")),
+                Some(PathBuf::from("cli_ag")),
+                |k| env_falsy.get(k).cloned(),
+            )
+            .unwrap();
+            assert_eq!(c3.db_path, PathBuf::from("cli_db.sqlite"));
+            assert_eq!(c3.antigravity_home, PathBuf::from("cli_ag"));
+            assert_eq!(c3.max_tool_result_bytes, DEFAULT_MAX_TOOL_RESULT_BYTES);
+            assert_eq!(c3.lazy_sync_budget_ms, DEFAULT_LAZY_SYNC_BUDGET_MS);
+            assert!(!c3.redact_secrets, "expected false for '{}'", falsy);
+        }
+
+        // 4. Default paths when no CLI/env/file
+        let env_missing: HashMap<&str, String> =
+            HashMap::from([("AGENT_MEMORY_CONFIG", "non_existent_cfg_999.toml".into())]);
+        let c4 = Config::load_with_env(None, None, |k| env_missing.get(k).cloned()).unwrap();
+        assert_eq!(c4.db_path, default_db_path());
+        assert_eq!(c4.antigravity_home, default_antigravity_home());
+        assert!(c4.redact_secrets);
     }
 }
