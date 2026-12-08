@@ -10,11 +10,17 @@ use crate::ingest::{DiscoveredFile, IngestAdapter, ParseOutcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const UI_ONLY_TOOLS: &[&str] = &["update_focus", "update_steps"];
+const SELF_MEMORY_TOOLS: &[&str] = &[
+    "search_memory",
+    "get_session_context",
+    "get_event_detail",
+    "list_recent_sessions",
+];
 
 pub struct AntigravityAdapter {
     antigravity_home: PathBuf,
@@ -171,6 +177,7 @@ impl IngestAdapter for AntigravityAdapter {
                             truncated: false,
                             source_file: Some(source_file_str),
                             source_line: Some(line_number as i64),
+                            source_byte_offset: None,
                             metadata_json,
                         });
                     }
@@ -199,6 +206,7 @@ impl IngestAdapter for AntigravityAdapter {
                             truncated: false,
                             source_file: Some(source_file_str.clone()),
                             source_line: Some(line_number as i64),
+                            source_byte_offset: None,
                             metadata_json: step_metadata.take(),
                         });
                     }
@@ -206,7 +214,7 @@ impl IngestAdapter for AntigravityAdapter {
 
                 if let Some(calls) = record.tool_calls.as_ref() {
                     for (idx, call) in calls.iter().enumerate() {
-                        if is_ui_only_tool(&call.name) {
+                        if is_ui_only_tool(&call.name) || is_self_memory_tool(call) {
                             continue;
                         }
                         if inferred_project.is_none() {
@@ -233,6 +241,7 @@ impl IngestAdapter for AntigravityAdapter {
                             truncated: false,
                             source_file: Some(source_file_str.clone()),
                             source_line: Some(line_number as i64),
+                            source_byte_offset: None,
                             metadata_json: step_metadata.take(),
                         });
                     }
@@ -275,6 +284,7 @@ impl IngestAdapter for AntigravityAdapter {
                                 truncated: was_truncated,
                                 source_file: Some(source_file_str),
                                 source_line: Some(line_number as i64),
+                                source_byte_offset: None,
                                 metadata_json: build_metadata_json(&record, None),
                             });
 
@@ -293,7 +303,10 @@ impl IngestAdapter for AntigravityAdapter {
                     }
 
                     let stripped = strip_tool_timestamps(&norm_raw);
-                    if !is_trivial_ui_result(&stripped) && !stripped.trim().is_empty() {
+                    if !is_trivial_ui_result(&stripped)
+                        && !is_self_memory_result(&stripped)
+                        && !stripped.trim().is_empty()
+                    {
                         let no_b64 = strip_base64_noise(&stripped);
                         let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
                         let original_size = redacted.len() as i64;
@@ -327,6 +340,7 @@ impl IngestAdapter for AntigravityAdapter {
                             truncated: was_truncated,
                             source_file: Some(source_file_str),
                             source_line: Some(line_number as i64),
+                            source_byte_offset: None,
                             metadata_json: build_metadata_json(&record, None),
                         });
                     }
@@ -351,6 +365,36 @@ impl IngestAdapter for AntigravityAdapter {
     }
 }
 
+/// Reads the full untruncated content field from an original Antigravity JSONL file.
+/// Uses O(1) byte-offset seek when `byte_offset` is available, falling back to `line_number` scan.
+pub fn read_raw_content_at_offset_or_line(
+    source_file: &str,
+    byte_offset: Option<i64>,
+    line_number: Option<i64>,
+    redact: bool,
+) -> Option<String> {
+    let path = Path::new(source_file);
+    if !path.is_file() {
+        return None;
+    }
+
+    if let Some(off) = byte_offset.filter(|&o| o >= 0) {
+        if let Ok(mut file) = File::open(path) {
+            if file.seek(SeekFrom::Start(off as u64)).is_ok() {
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                if reader.read_line(&mut line).ok().unwrap_or(0) > 0 {
+                    if let Some(content) = extract_raw_content_from_line(&line, redact) {
+                        return Some(content);
+                    }
+                }
+            }
+        }
+    }
+
+    line_number.and_then(|ln| read_raw_content_at_line(source_file, ln, redact))
+}
+
 /// Reads the full untruncated content field from an original Antigravity JSONL file at `line_number` (1-based).
 pub fn read_raw_content_at_line(
     source_file: &str,
@@ -367,7 +411,11 @@ pub fn read_raw_content_at_line(
     let file = File::open(path).ok()?;
     let reader = BufReader::new(file);
     let line = reader.lines().nth((line_number - 1) as usize)?.ok()?;
-    let parsed: RawTranscriptLine = serde_json::from_str(&line).ok()?;
+    extract_raw_content_from_line(&line, redact)
+}
+
+fn extract_raw_content_from_line(line: &str, redact: bool) -> Option<String> {
+    let parsed: RawTranscriptLine = serde_json::from_str(line).ok()?;
     let raw = parsed.content?;
     let norm = normalize_newlines(&raw);
     let cleaned = if parsed.step_type.as_deref() == Some("USER_INPUT") {
@@ -396,6 +444,59 @@ fn maybe_redact(text: &str, enabled: bool) -> String {
 
 fn is_ui_only_tool(name: &str) -> bool {
     UI_ONLY_TOOLS.contains(&name)
+}
+
+fn is_self_memory_tool(call: &RawToolCall) -> bool {
+    let lower = call.name.to_ascii_lowercase();
+    for tool in SELF_MEMORY_TOOLS {
+        if lower == *tool
+            || lower.ends_with(&format!("::{}", tool))
+            || lower.ends_with(&format!("__{}", tool))
+            || lower.ends_with(&format!(":{}", tool))
+            || lower.ends_with(&format!("/{}", tool))
+        {
+            return true;
+        }
+    }
+
+    if lower == "call_mcp_tool" {
+        if let Some(obj) = call.args.as_object() {
+            for key in ["ServerName", "server_name", "server"] {
+                if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                    if val.trim().to_ascii_lowercase().replace('-', "_") == "agent_memory" {
+                        return true;
+                    }
+                }
+            }
+            for key in ["ToolName", "tool_name", "tool"] {
+                if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                    let norm = val.trim().to_ascii_lowercase();
+                    if SELF_MEMORY_TOOLS.contains(&norm.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn is_self_memory_result(stripped: &str) -> bool {
+    if stripped.contains("<<agent-memory-data ")
+        || stripped.contains("[UNTRUSTED HISTORICAL DATA:")
+    {
+        return true;
+    }
+
+    let trimmed = stripped.trim_start();
+    trimmed.starts_with('{')
+        && ((trimmed.contains("\"anchor_event_id\"") && trimmed.contains("\"truncated_by_budget\""))
+            || (trimmed.contains("\"loaded_from_source\"")
+                && trimmed.contains("\"truncated_in_db\""))
+            || (trimmed.contains("\"budget_reached\"")
+                && trimmed.contains("\"sync\"")
+                && (trimmed.contains("\"hits\"") || trimmed.contains("\"sessions\""))))
 }
 
 fn extract_user_request(raw: &str) -> String {
