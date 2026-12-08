@@ -166,7 +166,10 @@ impl IngestAdapter for AntigravityAdapter {
 
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
-                            external_id: format!("antigravity:{}:{}:user", file.session_id, step_index),
+                            external_id: format!(
+                                "antigravity:{}:{}:user",
+                                file.session_id, step_index
+                            ),
                             seq: step_index * 100,
                             timestamp: timestamp.clone(),
                             role: Role::User,
@@ -195,7 +198,10 @@ impl IngestAdapter for AntigravityAdapter {
 
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
-                            external_id: format!("antigravity:{}:{}:msg", file.session_id, step_index),
+                            external_id: format!(
+                                "antigravity:{}:{}:msg",
+                                file.session_id, step_index
+                            ),
                             seq: step_index * 100,
                             timestamp: timestamp.clone(),
                             role: Role::Assistant,
@@ -483,15 +489,15 @@ fn is_self_memory_tool(call: &RawToolCall) -> bool {
 }
 
 fn is_self_memory_result(stripped: &str) -> bool {
-    if stripped.contains("<<agent-memory-data ")
-        || stripped.contains("[UNTRUSTED HISTORICAL DATA:")
+    if stripped.contains("<<agent-memory-data ") || stripped.contains("[UNTRUSTED HISTORICAL DATA:")
     {
         return true;
     }
 
     let trimmed = stripped.trim_start();
     trimmed.starts_with('{')
-        && ((trimmed.contains("\"anchor_event_id\"") && trimmed.contains("\"truncated_by_budget\""))
+        && ((trimmed.contains("\"anchor_event_id\"")
+            && trimmed.contains("\"truncated_by_budget\""))
             || (trimmed.contains("\"loaded_from_source\"")
                 && trimmed.contains("\"truncated_in_db\""))
             || (trimmed.contains("\"budget_reached\"")
@@ -606,7 +612,10 @@ mod tests {
 
     #[test]
     fn derive_session_title_strips_markdown_and_truncates_utf8() {
-        assert_eq!(derive_session_title("### **핵심 메시지**\n둘째 줄"), "핵심 메시지");
+        assert_eq!(
+            derive_session_title("### **핵심 메시지**\n둘째 줄"),
+            "핵심 메시지"
+        );
         let long_korean = format!("**{}**", "가나다라마바사아자차".repeat(10));
         let title = derive_session_title(&long_korean);
         assert!(title.ends_with('…'));
@@ -615,7 +624,8 @@ mod tests {
 
     #[test]
     fn infers_project_path_skipping_internal_antigravity_brain() {
-        let internal = json!({"Path": "C:/Users/me/.gemini/antigravity/brain/abc/logs/transcript.jsonl"});
+        let internal =
+            json!({"Path": "C:/Users/me/.gemini/antigravity/brain/abc/logs/transcript.jsonl"});
         assert!(infer_project_path_from_args(&internal).is_none());
 
         let workspace = json!({"Path": "/home/dev/project/src/main.rs"});
@@ -653,7 +663,10 @@ mod tests {
         let full = found.iter().find(|f| f.session_id == "conv-full").unwrap();
         assert!(full.file_path.ends_with("transcript_full.jsonl"));
 
-        let compact = found.iter().find(|f| f.session_id == "conv-compact").unwrap();
+        let compact = found
+            .iter()
+            .find(|f| f.session_id == "conv-compact")
+            .unwrap();
         assert!(compact.file_path.ends_with("transcript.jsonl"));
     }
 

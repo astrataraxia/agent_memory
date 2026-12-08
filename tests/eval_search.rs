@@ -318,7 +318,10 @@ fn search_quality_eval_harness_recall_and_mrr() {
                         .to_ascii_lowercase()
                         .contains(&case.expected_substring.to_ascii_lowercase())
             })
-            .or_else(|| hits.iter().position(|h| h.session_id == case.expected_session));
+            .or_else(|| {
+                hits.iter()
+                    .position(|h| h.session_id == case.expected_session)
+            });
 
         match rank {
             Some(0) => {

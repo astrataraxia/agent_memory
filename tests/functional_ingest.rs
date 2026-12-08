@@ -16,7 +16,13 @@ fn incremental_append_and_partial_line_recovery() {
         sid,
         &[
             user_line(0, "2026-12-07T01:00:00Z", "초기 대화 시작합니다"),
-            assistant_line(1, "2026-12-07T01:00:05Z", Some("첫 번째 응답입니다."), None, vec![]),
+            assistant_line(
+                1,
+                "2026-12-07T01:00:05Z",
+                Some("첫 번째 응답입니다."),
+                None,
+                vec![],
+            ),
         ],
     );
 
@@ -68,7 +74,13 @@ fn file_shrink_rotation_resyncs_safely_without_duplicates() {
         sid,
         &[
             user_line(0, "2026-12-07T02:00:00Z", &format!("첫 질문 {}", padding)),
-            assistant_line(1, "2026-12-07T02:00:05Z", Some(&format!("첫 답변 {}", padding)), None, vec![]),
+            assistant_line(
+                1,
+                "2026-12-07T02:00:05Z",
+                Some(&format!("첫 답변 {}", padding)),
+                None,
+                vec![],
+            ),
             tool_result_line(2, "2026-12-07T02:00:10Z", &format!("도구 출력 {}", padding)),
         ],
     );
@@ -83,7 +95,13 @@ fn file_shrink_rotation_resyncs_safely_without_duplicates() {
         &[
             user_line(0, "2026-12-07T02:00:00Z", &format!("첫 질문 {}", padding)),
             assistant_line(1, "2026-12-07T02:00:05Z", Some("짧은 답변"), None, vec![]),
-            assistant_line(3, "2026-12-07T02:01:00Z", Some("로테이션 이후 새 이벤트 ROTATED_NEW_EVENT"), None, vec![]),
+            assistant_line(
+                3,
+                "2026-12-07T02:01:00Z",
+                Some("로테이션 이후 새 이벤트 ROTATED_NEW_EVENT"),
+                None,
+                vec![],
+            ),
         ],
     );
 
@@ -112,7 +130,13 @@ fn corrupt_completed_line_is_skipped_without_blocking_following_lines() {
         &[
             user_line(0, "2026-12-07T03:00:00Z", "정상 라인 1 BEFORE_CORRUPT"),
             "{corrupt_json_line: [missing_quote".to_string(),
-            assistant_line(2, "2026-12-07T03:00:10Z", Some("정상 라인 2 AFTER_CORRUPT"), None, vec![]),
+            assistant_line(
+                2,
+                "2026-12-07T03:00:10Z",
+                Some("정상 라인 2 AFTER_CORRUPT"),
+                None,
+                vec![],
+            ),
         ],
     );
 
@@ -137,14 +161,19 @@ fn time_budget_sync_stops_cleanly_and_resumes() {
         let sid = format!("sess-budget-{}", i);
         env.write_session_lines(
             &sid,
-            &[user_line(0, &format!("2026-12-07T04:0{}:00Z", i), &format!("예산 테스트 {}", i))],
+            &[user_line(
+                0,
+                &format!("2026-12-07T04:0{}:00Z", i),
+                &format!("예산 테스트 {}", i),
+            )],
         );
     }
 
     let mut storage = env.open_storage();
     let adapters = ingest::default_adapters(&env.cfg);
 
-    let r_budget = ingest::sync_all(&mut storage, &adapters, &env.cfg, Some(Duration::ZERO)).unwrap();
+    let r_budget =
+        ingest::sync_all(&mut storage, &adapters, &env.cfg, Some(Duration::ZERO)).unwrap();
     assert!(r_budget.budget_reached);
     assert_eq!(r_budget.files_scanned, 3);
     assert_eq!(r_budget.remaining_files, 3);
@@ -232,7 +261,11 @@ fn session_exclusion_via_config_and_db_plus_unexclude() {
     );
     env.write_session_lines(
         "sess-active",
-        &[user_line(0, "2026-12-07T06:05:00Z", "활성 세션 EXCLUDE_TEST_TARGET")],
+        &[user_line(
+            0,
+            "2026-12-07T06:05:00Z",
+            "활성 세션 EXCLUDE_TEST_TARGET",
+        )],
     );
 
     let mut storage = env.open_storage();
@@ -241,7 +274,9 @@ fn session_exclusion_via_config_and_db_plus_unexclude() {
     assert_eq!(storage.stats().unwrap().session_count, 1);
 
     // Delete + exclude active session
-    let deleted = storage.delete_session("sess-active", true, Some("privacy")).unwrap();
+    let deleted = storage
+        .delete_session("sess-active", true, Some("privacy"))
+        .unwrap();
     assert_eq!(deleted, 1);
     assert_eq!(storage.stats().unwrap().excluded_session_count, 1);
 
@@ -314,14 +349,31 @@ fn subagent_session_linked_to_parent_and_hidden_from_default_sessions() {
         parent_id,
         &[
             user_line(0, "2026-12-07T11:00:00Z", "메인 사용자 질문입니다"),
-            assistant_line(1, "2026-12-07T11:00:05Z", Some("서브에이전트로 조사합니다."), None, vec![]),
+            assistant_line(
+                1,
+                "2026-12-07T11:00:05Z",
+                Some("서브에이전트로 조사합니다."),
+                None,
+                vec![],
+            ),
         ],
     );
     env.write_session_lines(
         sub_id,
         &[
-            subagent_line(0, "2026-12-07T11:00:06Z", parent_id, "코드베이스에서 SUBAGENT_FINDING_KEY 탐색"),
-            assistant_line(1, "2026-12-07T11:00:10Z", Some("발견 완료: SUBAGENT_FINDING_KEY"), None, vec![]),
+            subagent_line(
+                0,
+                "2026-12-07T11:00:06Z",
+                parent_id,
+                "코드베이스에서 SUBAGENT_FINDING_KEY 탐색",
+            ),
+            assistant_line(
+                1,
+                "2026-12-07T11:00:10Z",
+                Some("발견 완료: SUBAGENT_FINDING_KEY"),
+                None,
+                vec![],
+            ),
         ],
     );
 
@@ -336,7 +388,10 @@ fn subagent_session_linked_to_parent_and_hidden_from_default_sessions() {
 
     let all_sessions = storage.list_recent_sessions(None, None, true, 10).unwrap();
     assert_eq!(all_sessions.len(), 2);
-    let sub_sess = all_sessions.iter().find(|s| s.session_id == sub_id).unwrap();
+    let sub_sess = all_sessions
+        .iter()
+        .find(|s| s.session_id == sub_id)
+        .unwrap();
     assert_eq!(sub_sess.session_kind, SessionKind::Subagent);
     assert_eq!(sub_sess.parent_session_id.as_deref(), Some(parent_id));
     assert!(sub_sess
@@ -421,7 +476,11 @@ fn self_memory_mcp_calls_and_results_are_not_indexed() {
                 ..Default::default()
             })
             .unwrap();
-        assert!(hits.is_empty(), "self-memory token '{}' should not be indexed", dropped);
+        assert!(
+            hits.is_empty(),
+            "self-memory token '{}' should not be indexed",
+            dropped
+        );
     }
 
     for kept in [
@@ -437,7 +496,12 @@ fn self_memory_mcp_calls_and_results_are_not_indexed() {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(hits.len(), 1, "legitimate token '{}' should remain indexed", kept);
+        assert_eq!(
+            hits.len(),
+            1,
+            "legitimate token '{}' should remain indexed",
+            kept
+        );
     }
 }
 
@@ -545,9 +609,11 @@ fn read_raw_content_at_line_and_self_filter_negative_edges() {
     let env = FixtureEnv::new();
     let path = env.write_session_lines(
         "sess-raw-edge",
-        &[
-            tool_result_line(0, "2026-12-07T04:00:00Z", r#"{"sync":true,"ok":"LEGIT_JSON_RESULT"}"#),
-        ],
+        &[tool_result_line(
+            0,
+            "2026-12-07T04:00:00Z",
+            r#"{"sync":true,"ok":"LEGIT_JSON_RESULT"}"#,
+        )],
     );
     let path_str = path.to_string_lossy().to_string();
 
@@ -582,7 +648,11 @@ fn rewrite_with_larger_or_same_size_triggers_full_resync_via_sha256() {
     let path = env.write_session_lines(
         sid,
         &[
-            user_line(0, "2026-12-07T06:00:00Z", "원본 첫 줄 메시지 ORIGINAL_HEAD_AAA"),
+            user_line(
+                0,
+                "2026-12-07T06:00:00Z",
+                "원본 첫 줄 메시지 ORIGINAL_HEAD_AAA",
+            ),
             assistant_line(
                 1,
                 "2026-12-07T06:00:05Z",
@@ -602,7 +672,10 @@ fn rewrite_with_larger_or_same_size_triggers_full_resync_via_sha256() {
     let cur1 = storage.get_cursor(&file_key).unwrap().unwrap();
     assert!(cur1.head_sha.is_some());
     assert!(cur1.tail_sha.is_some());
-    assert_eq!(cur1.file_mtime_ms, -1, "recent file must be marked racily-clean");
+    assert_eq!(
+        cur1.file_mtime_ms, -1,
+        "recent file must be marked racily-clean"
+    );
 
     // Re-syncing unchanged file inside racily-clean window must NOT re-parse
     let r_noop = env.sync_all(&mut storage);
@@ -655,7 +728,13 @@ fn source_byte_offset_enables_o1_seek_and_falls_back_cleanly() {
         sid,
         &[
             user_line(0, "2026-12-07T07:00:00Z", "첫 줄 질문"),
-            assistant_line(1, "2026-12-07T07:00:02Z", Some("둘째 줄 응답"), None, vec![]),
+            assistant_line(
+                1,
+                "2026-12-07T07:00:02Z",
+                Some("둘째 줄 응답"),
+                None,
+                vec![],
+            ),
             tool_result_line(2, "2026-12-07T07:00:05Z", &huge),
         ],
     );

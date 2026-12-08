@@ -146,7 +146,11 @@ fn code_identifiers_paths_and_literal_like_wildcards() {
     let mut storage = env.open_storage();
     env.sync_all(&mut storage);
 
-    for code_term in ["std::io::Error", r"C:\Users\dev\app.rs", "max_tool_result_bytes"] {
+    for code_term in [
+        "std::io::Error",
+        r"C:\Users\dev\app.rs",
+        "max_tool_result_bytes",
+    ] {
         let hits = storage
             .search(&SearchQuery {
                 query: code_term.into(),
@@ -177,7 +181,9 @@ fn code_identifiers_paths_and_literal_like_wildcards() {
         })
         .unwrap();
     assert_eq!(underscore_hits.len(), 1);
-    assert!(underscore_hits[0].snippet.contains("max«_»tool_result_bytes"));
+    assert!(underscore_hits[0]
+        .snippet
+        .contains("max«_»tool_result_bytes"));
 }
 
 #[test]
@@ -187,7 +193,11 @@ fn multi_session_filters_date_range_project_role_and_sort_order() {
     env.write_session_lines(
         "sess-nov",
         &[
-            user_line(0, "2026-11-01T10:00:00Z", "공통키워드 alpha 프로젝트 초기 작업"),
+            user_line(
+                0,
+                "2026-11-01T10:00:00Z",
+                "공통키워드 alpha 프로젝트 초기 작업",
+            ),
             assistant_line(
                 1,
                 "2026-11-01T10:01:00Z",
@@ -214,7 +224,13 @@ fn multi_session_filters_date_range_project_role_and_sort_order() {
         "sess-dec-7",
         &[
             user_line(0, "2026-12-07T15:00:00Z", "공통키워드 최신 세션 질문"),
-            assistant_line(1, "2026-12-07T15:02:00Z", Some("공통키워드 공통키워드 공통키워드 답변"), None, vec![]),
+            assistant_line(
+                1,
+                "2026-12-07T15:02:00Z",
+                Some("공통키워드 공통키워드 공통키워드 답변"),
+                None,
+                vec![],
+            ),
         ],
     );
 
@@ -298,7 +314,10 @@ fn crlf_bare_cr_cross_os_paths_and_angle_brackets_preserved() {
     let title = sessions[0].title.as_deref().unwrap();
     assert!(!title.contains('\r'));
     assert!(!title.contains('\n'));
-    assert_eq!(sessions[0].project_path.as_deref(), Some("C:/Users/dev/repo"));
+    assert_eq!(
+        sessions[0].project_path.as_deref(),
+        Some("C:/Users/dev/repo")
+    );
 
     // Preserve inner </USER_REQUEST> and < > angle brackets verbatim
     let angle_hits = storage
@@ -326,7 +345,12 @@ fn crlf_bare_cr_cross_os_paths_and_angle_brackets_preserved() {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(hits.len(), 1, "project filter '{}' should match", proj_filter);
+        assert_eq!(
+            hits.len(),
+            1,
+            "project filter '{}' should match",
+            proj_filter
+        );
     }
 }
 
@@ -338,10 +362,26 @@ fn max_per_session_prevents_saturation_and_boosts_conversation_messages() {
     env.write_session_lines(
         "sess-noisy",
         &[
-            tool_result_line(0, "2026-12-07T01:00:00Z", "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET"),
-            tool_result_line(1, "2026-12-07T01:00:01Z", "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET"),
-            tool_result_line(2, "2026-12-07T01:00:02Z", "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET"),
-            tool_result_line(3, "2026-12-07T01:00:03Z", "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET"),
+            tool_result_line(
+                0,
+                "2026-12-07T01:00:00Z",
+                "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET",
+            ),
+            tool_result_line(
+                1,
+                "2026-12-07T01:00:01Z",
+                "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET",
+            ),
+            tool_result_line(
+                2,
+                "2026-12-07T01:00:02Z",
+                "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET",
+            ),
+            tool_result_line(
+                3,
+                "2026-12-07T01:00:03Z",
+                "DIVERSITY_TARGET DIVERSITY_TARGET DIVERSITY_TARGET",
+            ),
         ],
     );
     // Target session with a concise assistant answer mentioning the keyword
@@ -371,7 +411,10 @@ fn max_per_session_prevents_saturation_and_boosts_conversation_messages() {
     assert_eq!(diverse_hits.len(), 3);
     assert!(diverse_hits.iter().any(|h| h.session_id == "sess-target"));
     assert_eq!(
-        diverse_hits.iter().filter(|h| h.session_id == "sess-noisy").count(),
+        diverse_hits
+            .iter()
+            .filter(|h| h.session_id == "sess-noisy")
+            .count(),
         2
     );
 
@@ -379,7 +422,11 @@ fn max_per_session_prevents_saturation_and_boosts_conversation_messages() {
     env.write_session_lines(
         "sess-boost-cmp",
         &[
-            tool_result_line(0, "2026-12-07T02:00:00Z", "EQUAL_BOOST_PROBE 동일한 텍스트 길이"),
+            tool_result_line(
+                0,
+                "2026-12-07T02:00:00Z",
+                "EQUAL_BOOST_PROBE 동일한 텍스트 길이",
+            ),
             assistant_line(
                 1,
                 "2026-12-07T02:00:00Z",
@@ -414,17 +461,27 @@ fn fts5_integrity_check_after_insert_and_delete() {
     let env = FixtureEnv::new();
     env.write_session_lines(
         "sess-keep",
-        &[user_line(0, "2026-12-07T01:00:00Z", "보존될 데이터 SURVIVING_TERM")],
+        &[user_line(
+            0,
+            "2026-12-07T01:00:00Z",
+            "보존될 데이터 SURVIVING_TERM",
+        )],
     );
     env.write_session_lines(
         "sess-drop",
-        &[user_line(0, "2026-12-07T02:00:00Z", "삭제될 데이터 DELETED_TERM")],
+        &[user_line(
+            0,
+            "2026-12-07T02:00:00Z",
+            "삭제될 데이터 DELETED_TERM",
+        )],
     );
 
     let mut storage = env.open_storage();
     env.sync_all(&mut storage);
 
-    storage.delete_session("sess-drop", true, Some("cleanup")).unwrap();
+    storage
+        .delete_session("sess-drop", true, Some("cleanup"))
+        .unwrap();
 
     assert!(storage
         .search(&SearchQuery {
@@ -450,7 +507,10 @@ fn fts5_integrity_check_after_insert_and_delete() {
     // SQLite FTS5 internal consistency check
     storage
         .conn()
-        .execute("INSERT INTO events_fts(events_fts) VALUES('integrity-check')", [])
+        .execute(
+            "INSERT INTO events_fts(events_fts) VALUES('integrity-check')",
+            [],
+        )
         .unwrap();
 }
 
@@ -460,7 +520,11 @@ fn or_fallback_triggers_on_zero_hit_multi_term_query() {
     env.write_session_lines(
         "sess-or-01",
         &[
-            user_line(0, "2026-12-07T10:00:00Z", "SQLite WAL 모드로 트랜잭션을 처리합니다"),
+            user_line(
+                0,
+                "2026-12-07T10:00:00Z",
+                "SQLite WAL 모드로 트랜잭션을 처리합니다",
+            ),
             assistant_line(
                 1,
                 "2026-12-07T10:00:05Z",
@@ -598,7 +662,13 @@ fn or_fallback_short_only_and_mixed_3_token_queries() {
         "sess-or-mix",
         &[
             user_line(0, "2026-12-07T10:00:00Z", "SQLite 락 문제를 해결했습니다"),
-            assistant_line(1, "2026-12-07T10:01:00Z", Some("키 관리도 중요합니다"), None, vec![]),
+            assistant_line(
+                1,
+                "2026-12-07T10:01:00Z",
+                Some("키 관리도 중요합니다"),
+                None,
+                vec![],
+            ),
         ],
     );
     let mut storage = env.open_storage();

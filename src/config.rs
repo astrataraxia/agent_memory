@@ -29,7 +29,10 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn load(db_override: Option<PathBuf>, antigravity_override: Option<PathBuf>) -> Result<Self> {
+    pub fn load(
+        db_override: Option<PathBuf>,
+        antigravity_override: Option<PathBuf>,
+    ) -> Result<Self> {
         Self::load_with_env(db_override, antigravity_override, |key| env::var(key).ok())
     }
 

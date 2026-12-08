@@ -3,6 +3,12 @@ name = "agent-memory"
 version = "0.1.0"
 edition = "2021"
 description = "Local-first, lossless raw event log agent memory powered by SQLite FTS5"
+license = "Apache-2.0"
+repository = "https://github.com/astrataraxia/agent_memory"
+readme = "README.md"
+keywords = ["agent", "memory", "mcp", "sqlite", "fts5"]
+categories = ["command-line-utilities"]
+rust-version = "1.89"
 
 [[bin]]
 name = "agent-memory"

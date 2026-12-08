@@ -235,10 +235,7 @@ fn main() -> Result<()> {
                 }
             }
 
-            let parsed_role = role
-                .as_deref()
-                .map(str::parse::<Role>)
-                .transpose()?;
+            let parsed_role = role.as_deref().map(str::parse::<Role>).transpose()?;
             let parsed_event_type = event_type
                 .as_deref()
                 .map(str::parse::<EventType>)
@@ -435,12 +432,22 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
                 println!("DB Path  : {}", stats.db_path);
-                println!("DB Size  : {:.2} MB ({} bytes)", stats.db_size_bytes as f64 / (1024.0 * 1024.0), stats.db_size_bytes);
-                println!("Sessions : {} (excluded: {})", stats.session_count, stats.excluded_session_count);
+                println!(
+                    "DB Size  : {:.2} MB ({} bytes)",
+                    stats.db_size_bytes as f64 / (1024.0 * 1024.0),
+                    stats.db_size_bytes
+                );
+                println!(
+                    "Sessions : {} (excluded: {})",
+                    stats.session_count, stats.excluded_session_count
+                );
                 println!("Events   : {}", stats.event_count);
                 println!("Cursors  : {}", stats.cursor_count);
                 for a in stats.agents {
-                    println!("  - {}: {} sessions, {} events", a.source_agent, a.sessions, a.events);
+                    println!(
+                        "  - {}: {} sessions, {} events",
+                        a.source_agent, a.sessions, a.events
+                    );
                 }
             }
             Ok(())
@@ -483,7 +490,11 @@ fn main() -> Result<()> {
                 "Deleted session {} ({} events){}",
                 session_id,
                 deleted,
-                if exclude { " and excluded from future syncs" } else { "" }
+                if exclude {
+                    " and excluded from future syncs"
+                } else {
+                    ""
+                }
             );
             Ok(())
         }

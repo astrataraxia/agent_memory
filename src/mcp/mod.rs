@@ -134,10 +134,18 @@ pub fn handle_request_with_coordinator(
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(json_rpc_error(req_id, -32602, "Missing tool name"));
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
-            match tools::call_tool_formatted_with_coordinator(storage, cfg, coordinator, name, &args)
-            {
+            match tools::call_tool_formatted_with_coordinator(
+                storage,
+                cfg,
+                coordinator,
+                name,
+                &args,
+            ) {
                 Ok(text) => {
                     let result = json!({
                         "content": [

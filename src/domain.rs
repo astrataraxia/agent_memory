@@ -25,7 +25,10 @@ impl FromStr for SessionKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "user" => Ok(SessionKind::User),
             "subagent" => Ok(SessionKind::Subagent),
-            other => Err(anyhow!("invalid session_kind '{}'; expected 'user' or 'subagent'", other)),
+            other => Err(anyhow!(
+                "invalid session_kind '{}'; expected 'user' or 'subagent'",
+                other
+            )),
         }
     }
 }

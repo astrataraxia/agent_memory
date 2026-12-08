@@ -91,7 +91,8 @@ impl Storage {
             }
 
             if q.project.as_deref().is_none_or(|p| p.trim().is_empty()) {
-                if let Some(boost_proj) = q.boost_project.as_deref().filter(|s| !s.trim().is_empty())
+                if let Some(boost_proj) =
+                    q.boost_project.as_deref().filter(|s| !s.trim().is_empty())
                 {
                     let norm_boost = normalize_cross_os_path(boost_proj);
                     if !norm_boost.is_empty() {
@@ -363,8 +364,7 @@ impl Storage {
             Vec::new()
         };
 
-        let mut raw_events =
-            Vec::with_capacity(before_events.len() + 1 + after_events.len());
+        let mut raw_events = Vec::with_capacity(before_events.len() + 1 + after_events.len());
         raw_events.append(&mut before_events);
         raw_events.push(anchor_event);
         raw_events.extend(after_events);
@@ -386,7 +386,8 @@ impl Storage {
             .checked_div(non_anchor_count)
             .map(|per| per.clamp(80, 2500))
             .unwrap_or(0);
-        let has_after = !raw_events.is_empty() && raw_events.last().is_some_and(|e| e.id != anchor.id);
+        let has_after =
+            !raw_events.is_empty() && raw_events.last().is_some_and(|e| e.id != anchor.id);
 
         let mut used_chars = 0usize;
         let mut seen_anchor = false;
@@ -706,7 +707,10 @@ fn parse_query(input: &str) -> ParsedQuery {
             c if c.is_whitespace() && !in_quotes => {
                 let trimmed = current.trim().to_string();
                 if !trimmed.is_empty() {
-                    if !token_quoted && !token_negated && trimmed.starts_with('-') && trimmed.len() > 1
+                    if !token_quoted
+                        && !token_negated
+                        && trimmed.starts_with('-')
+                        && trimmed.len() > 1
                     {
                         let body = trimmed[1..].to_string();
                         raw_tokens.push((body, true, trimmed));
@@ -754,7 +758,9 @@ fn parse_query(input: &str) -> ParsedQuery {
         }
     }
 
-    if parsed.positive_fts.is_empty() && parsed.positive_short.is_empty() && !neg_literals.is_empty()
+    if parsed.positive_fts.is_empty()
+        && parsed.positive_short.is_empty()
+        && !neg_literals.is_empty()
     {
         parsed.negatives.clear();
         for lit in neg_literals {
@@ -917,7 +923,9 @@ mod tests {
                 role: Role::Assistant,
                 event_type: EventType::Message,
                 tool_name: None,
-                content: "네, WAL 모드와 busy_timeout 설정으로 동시 읽기/쓰기 시 락 문제를 방지합니다.".into(),
+                content:
+                    "네, WAL 모드와 busy_timeout 설정으로 동시 읽기/쓰기 시 락 문제를 방지합니다."
+                        .into(),
                 content_size: 100,
                 truncated: false,
                 source_file: None,
@@ -995,7 +1003,9 @@ mod tests {
             role: Role::Tool,
             event_type: EventType::ToolResult,
             tool_name: None,
-            content: "진행률 100% 완료 — C++ error: std::io::Error (AND OR NOT) max_tool_result_bytes".into(),
+            content:
+                "진행률 100% 완료 — C++ error: std::io::Error (AND OR NOT) max_tool_result_bytes"
+                    .into(),
             content_size: 90,
             truncated: false,
             source_file: None,
@@ -1068,9 +1078,15 @@ mod tests {
         }];
         storage.write_batch(Some(&session), &events, None).unwrap();
 
-        let p1 = storage.get_event_detail(1, 0, 100, false, |_, _| None).unwrap();
-        let p2 = storage.get_event_detail(1, 100, 100, false, |_, _| None).unwrap();
-        let p3 = storage.get_event_detail(1, 200, 100, false, |_, _| None).unwrap();
+        let p1 = storage
+            .get_event_detail(1, 0, 100, false, |_, _| None)
+            .unwrap();
+        let p2 = storage
+            .get_event_detail(1, 100, 100, false, |_, _| None)
+            .unwrap();
+        let p3 = storage
+            .get_event_detail(1, 200, 100, false, |_, _| None)
+            .unwrap();
 
         assert!(p1.has_more);
         assert!(p2.has_more);
@@ -1097,7 +1113,11 @@ mod tests {
                 external_id: format!("ctx:{}", i),
                 seq: i * 100,
                 timestamp: format!("2026-12-07T00:0{}:00Z", i),
-                role: if i % 2 == 0 { Role::User } else { Role::Assistant },
+                role: if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
                 event_type: EventType::Message,
                 tool_name: None,
                 content: format!("메시지{} {}", i, "내용".repeat(500)),

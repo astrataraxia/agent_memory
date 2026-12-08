@@ -35,7 +35,13 @@ fn cli_full_lifecycle_subcommands() {
         &[
             user_line(0, "2026-12-07T10:00:00Z", "메모리 락 이슈 분석해줘"),
             tool_result_line(1, "2026-12-07T10:00:05Z", &huge),
-            assistant_line(2, "2026-12-07T10:00:10Z", Some("WAL 모드로 메모리 락을 해결했습니다."), None, vec![]),
+            assistant_line(
+                2,
+                "2026-12-07T10:00:10Z",
+                Some("WAL 모드로 메모리 락을 해결했습니다."),
+                None,
+                vec![],
+            ),
         ],
     );
 
@@ -84,7 +90,17 @@ fn cli_full_lifecycle_subcommands() {
     assert_eq!(ctx["events"].as_array().unwrap().len(), 3);
 
     // 8. detail <id> --full --json
-    let (ok, out, err) = run_cli(&env, &["--json", "detail", &tool_ev_id, "--full", "--limit", "64000"]);
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "detail",
+            &tool_ev_id,
+            "--full",
+            "--limit",
+            "64000",
+        ],
+    );
     assert!(ok, "detail failed: {}", err);
     let detail: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(detail["loaded_from_source"], true);
@@ -125,10 +141,20 @@ fn cli_full_lifecycle_subcommands() {
 
     let (ok, out, err) = run_cli(&env, &["--json", "search", "메모리 락", "--no-sync"]);
     assert!(ok, "post-compact search failed: {}", err);
-    assert_eq!(serde_json::from_str::<Value>(&out).unwrap().as_array().unwrap().len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     // 11. delete-session --exclude
-    let (ok, _, err) = run_cli(&env, &["delete-session", sid, "--exclude", "--reason", "cli-test"]);
+    let (ok, _, err) = run_cli(
+        &env,
+        &["delete-session", sid, "--exclude", "--reason", "cli-test"],
+    );
     assert!(ok, "delete-session failed: {}", err);
 
     let (ok, out, err) = run_cli(&env, &["--json", "stats"]);

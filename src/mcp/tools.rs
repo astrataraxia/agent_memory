@@ -294,12 +294,7 @@ fn parse_response_format(args: &Value) -> Result<ResponseFormat> {
     }
 }
 
-pub fn call_tool(
-    storage: &mut Storage,
-    cfg: &Config,
-    name: &str,
-    args: &Value,
-) -> Result<Value> {
+pub fn call_tool(storage: &mut Storage, cfg: &Config, name: &str, args: &Value) -> Result<Value> {
     let coordinator = SyncCoordinator::new(false);
     call_tool_with_coordinator(storage, cfg, &coordinator, name, args)
 }
@@ -323,8 +318,14 @@ pub fn call_tool_formatted_with_coordinator(
     args: &Value,
 ) -> Result<String> {
     let format = parse_response_format(args)?;
-    let (compact_text, json_value) =
-        execute_tool(storage, cfg, coordinator, name, args, format == ResponseFormat::Compact)?;
+    let (compact_text, json_value) = execute_tool(
+        storage,
+        cfg,
+        coordinator,
+        name,
+        args,
+        format == ResponseFormat::Compact,
+    )?;
     match format {
         ResponseFormat::Compact => Ok(frame_untrusted(&compact_text)),
         ResponseFormat::Json => Ok(serde_json::to_string(&json_value)?),
@@ -430,14 +431,8 @@ fn execute_tool(
                 .get("event_id")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| anyhow!("missing required integer argument 'event_id'"))?;
-            let before = args
-                .get("before")
-                .and_then(Value::as_u64)
-                .unwrap_or(3) as usize;
-            let after = args
-                .get("after")
-                .and_then(Value::as_u64)
-                .unwrap_or(3) as usize;
+            let before = args.get("before").and_then(Value::as_u64).unwrap_or(3) as usize;
+            let after = args.get("after").and_then(Value::as_u64).unwrap_or(3) as usize;
             let max_chars = args
                 .get("max_chars")
                 .and_then(Value::as_u64)
@@ -452,21 +447,12 @@ fn execute_tool(
         }
         "get_event_detail" => {
             let ids = collect_event_ids(args)?;
-            let full = args
-                .get("full")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
             let redact = cfg.redact_secrets;
 
             if ids.len() == 1 {
-                let offset = args
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let limit = args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(8000) as usize;
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8000) as usize;
                 let detail = storage.get_event_detail_with_offset(
                     ids[0],
                     offset,
@@ -522,10 +508,7 @@ fn execute_tool(
                         })
                         .collect();
                     let count = json_items.len();
-                    Ok((
-                        String::new(),
-                        json!({"items": json_items, "count": count}),
-                    ))
+                    Ok((String::new(), json!({"items": json_items, "count": count})))
                 }
             }
         }
@@ -536,10 +519,7 @@ fn execute_tool(
                 .get("include_subagents")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(10) as usize;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
 
             let sessions = storage.list_recent_sessions(
                 project.as_deref(),
@@ -548,7 +528,10 @@ fn execute_tool(
                 limit,
             )?;
             if render_compact {
-                Ok((format_sessions_compact(&sessions, &sync_status), Value::Null))
+                Ok((
+                    format_sessions_compact(&sessions, &sync_status),
+                    Value::Null,
+                ))
             } else {
                 let payload = json!({
                     "sessions": sessions,

@@ -59,7 +59,12 @@ impl Storage {
         &self.db_path
     }
 
-    pub fn delete_session(&mut self, session_id: &str, exclude: bool, reason: Option<&str>) -> Result<usize> {
+    pub fn delete_session(
+        &mut self,
+        session_id: &str,
+        exclude: bool,
+        reason: Option<&str>,
+    ) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let deleted_events = tx.execute(
             "DELETE FROM events WHERE session_id = ?1",
@@ -121,12 +126,12 @@ impl Storage {
         let event_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-        let excluded_session_count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM excluded_sessions", [], |r| r.get(0))?;
-        let cursor_count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM ingest_cursors", [], |r| r.get(0))?;
+        let excluded_session_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM excluded_sessions", [], |r| r.get(0))?;
+        let cursor_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM ingest_cursors", [], |r| r.get(0))?;
 
         let mut stmt = self.conn.prepare(
             "SELECT s.source_agent,

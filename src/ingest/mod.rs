@@ -258,7 +258,8 @@ fn sync_single_file(
 
         if pending_events.len() >= BATCH_COMMIT_SIZE {
             let cursor = build_cursor_record(file, current_offset, current_line)?;
-            let res = storage.write_batch(merged_session.as_ref(), &pending_events, Some(&cursor))?;
+            let res =
+                storage.write_batch(merged_session.as_ref(), &pending_events, Some(&cursor))?;
             total_inserted += res.inserted;
             total_skipped += res.skipped;
             pending_events.clear();

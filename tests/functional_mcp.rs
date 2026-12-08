@@ -108,7 +108,13 @@ fn mcp_four_tool_agent_workflow() {
         &[
             user_line(0, "2026-12-07T08:00:00Z", "빌드 에러 해결 흐름을 기억해줘"),
             tool_result_line(1, "2026-12-07T08:00:05Z", &huge),
-            assistant_line(2, "2026-12-07T08:00:10Z", Some("END_MARKER_99 원인은 경로 설정이었습니다."), None, vec![]),
+            assistant_line(
+                2,
+                "2026-12-07T08:00:10Z",
+                Some("END_MARKER_99 원인은 경로 설정이었습니다."),
+                None,
+                vec![],
+            ),
         ],
     );
 
@@ -121,7 +127,9 @@ fn mcp_four_tool_agent_workflow() {
         &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_recent_sessions","arguments":{"limit":5}}}),
     )
     .unwrap();
-    let list_text = list_compact["result"]["content"][0]["text"].as_str().unwrap();
+    let list_text = list_compact["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(list_text.contains("[UNTRUSTED HISTORICAL DATA:"));
     assert!(list_text.contains("<<agent-memory-data "));
     assert!(list_text.contains("<</agent-memory-data "));
@@ -177,7 +185,9 @@ fn mcp_four_tool_agent_workflow() {
         &json!({"jsonrpc":"2.0","id":120,"method":"tools/call","params":{"name":"get_session_context","arguments":{"event_id":event_id,"before":1,"after":1}}}),
     )
     .unwrap();
-    let ctx_text = ctx_compact["result"]["content"][0]["text"].as_str().unwrap();
+    let ctx_text = ctx_compact["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(ctx_text.contains("<<agent-memory-data "));
     assert!(ctx_text.contains(&format!("anchor=#{}", event_id)));
     assert!(ctx_text.contains(&format!(">>> [#{}]", event_id)));
@@ -243,7 +253,11 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
     let env = FixtureEnv::new();
     env.write_session_lines(
         "sess-stdio-01",
-        &[user_line(0, "2026-12-07T09:00:00Z", "서브프로세스 MCP 한국어 테스트")],
+        &[user_line(
+            0,
+            "2026-12-07T09:00:00Z",
+            "서브프로세스 MCP 한국어 테스트",
+        )],
     );
 
     let bin = env!("CARGO_BIN_EXE_agent-memory");
@@ -264,10 +278,14 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
         let stdin = child.stdin.as_mut().unwrap();
         let payload = concat!(
             "{not valid json\n",
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#, "\n",
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, "\n",
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_memory","arguments":{"query":"한국어 테스트"}}}"#, "\n"
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_memory","arguments":{"query":"한국어 테스트"}}}"#,
+            "\n"
         );
         stdin.write_all(payload.as_bytes()).unwrap();
         stdin.flush().unwrap();
@@ -408,7 +426,10 @@ fn mcp_batch_detail_fair_budget_dedup_and_20_cap() {
     for item in items {
         assert_eq!(item["found"], true);
         let returned = item["detail"]["returned_chars"].as_u64().unwrap();
-        assert_eq!(returned, 500, "tight budget must clamp per-item limit to 500");
+        assert_eq!(
+            returned, 500,
+            "tight budget must clamp per-item limit to 500"
+        );
         assert_eq!(item["detail"]["has_more"], true);
     }
 }

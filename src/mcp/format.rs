@@ -36,11 +36,7 @@ pub fn frame_untrusted(body: &str) -> String {
     )
 }
 
-pub fn format_search_compact(
-    hits: &[SearchHit],
-    relaxed_or: bool,
-    sync_status: &Value,
-) -> String {
+pub fn format_search_compact(hits: &[SearchHit], relaxed_or: bool, sync_status: &Value) -> String {
     let mut out = String::new();
     let mode_note = if relaxed_or { " (or_fallback)" } else { "" };
     let sync_note = format_sync_note(sync_status);
@@ -107,11 +103,7 @@ pub fn format_context_compact(ctx: &SessionContextResult) -> String {
     let _ = writeln!(
         out,
         "Session {} ({}) | {} | anchor=#{}{}",
-        ctx.session.session_id,
-        ctx.session.source_agent,
-        title,
-        ctx.anchor_event_id,
-        budget_note
+        ctx.session.session_id, ctx.session.source_agent, title, ctx.anchor_event_id, budget_note
     );
 
     for ev in &ctx.events {
@@ -237,11 +229,7 @@ pub fn format_sessions_compact(sessions: &[SessionSummary], sync_status: &Value)
 }
 
 fn format_sync_note(sync_status: &Value) -> String {
-    if sync_status
-        .get("sync_in_progress")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
+    if sync_status.get("sync_in_progress").and_then(Value::as_bool) == Some(true) {
         return " | sync=in_progress".to_string();
     }
     let inserted = sync_status
@@ -291,7 +279,11 @@ mod tests {
     use crate::domain::ContextEvent;
     use serde_json::json;
 
-    fn sample_session(kind: SessionKind, parent: Option<&str>, title: Option<&str>) -> SessionSummary {
+    fn sample_session(
+        kind: SessionKind,
+        parent: Option<&str>,
+        title: Option<&str>,
+    ) -> SessionSummary {
         SessionSummary {
             session_id: "sess-1234567890".into(),
             source_agent: "antigravity".into(),
@@ -330,7 +322,7 @@ mod tests {
         };
 
         let partial = format_search_compact(
-            &[hit.clone()],
+            std::slice::from_ref(&hit),
             true,
             &json!({"budget_reached": true, "events_inserted": 5, "remaining_files": 3}),
         );
@@ -375,35 +367,38 @@ mod tests {
         };
 
         let out = format_context_compact(&ctx);
-        assert!(out.contains("Session sess-1234567890 (antigravity) | (untitled) | anchor=#2 [budget_clipped]"));
+        assert!(out.contains(
+            "Session sess-1234567890 (antigravity) | (untitled) | anchor=#2 [budget_clipped]"
+        ));
         assert!(out.contains("    [#1] 2026-12-07 08:00 user/message:"));
         assert!(out.contains(">>> [#2] 2026-12-07 08:00 tool/tool_result(grep) [trunc]:"));
     }
 
     #[test]
     fn format_detail_compact_and_batch_cover_source_db_trunc_and_has_more() {
-        let make_detail = |id: i64, loaded_from_source: bool, truncated_in_db: bool, has_more: bool| {
-            EventDetailResult {
-                id,
-                session_id: "sess-detail-9999".into(),
-                source_agent: "antigravity".into(),
-                seq: 0,
-                timestamp: "2026-12-07T09:15:00Z".into(),
-                role: "tool".into(),
-                event_type: "tool_result".into(),
-                tool_name: Some("read_file".into()),
-                content: "hello".into(),
-                total_chars: 100,
-                offset: 10,
-                returned_chars: 5,
-                has_more,
-                truncated_in_db,
-                loaded_from_source,
-                source_file: None,
-                source_line: None,
-                metadata_json: None,
-            }
-        };
+        let make_detail =
+            |id: i64, loaded_from_source: bool, truncated_in_db: bool, has_more: bool| {
+                EventDetailResult {
+                    id,
+                    session_id: "sess-detail-9999".into(),
+                    source_agent: "antigravity".into(),
+                    seq: 0,
+                    timestamp: "2026-12-07T09:15:00Z".into(),
+                    role: "tool".into(),
+                    event_type: "tool_result".into(),
+                    tool_name: Some("read_file".into()),
+                    content: "hello".into(),
+                    total_chars: 100,
+                    offset: 10,
+                    returned_chars: 5,
+                    has_more,
+                    truncated_in_db,
+                    loaded_from_source,
+                    source_file: None,
+                    source_line: None,
+                    metadata_json: None,
+                }
+            };
 
         let single_src = format_detail_compact(&make_detail(1, true, true, true));
         assert!(single_src.contains("[#1] 2026-12-07 09:15 | sess=sess-det | tool/tool_result(read_file) | chars 10-15/100 [source] [has_more next_offset=15]"));

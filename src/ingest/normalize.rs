@@ -59,10 +59,7 @@ pub fn sanitize_single_line(text: &str) -> String {
 /// - uppercases Windows drive letter (`c:/...` -> `C:/...`)
 /// - strips trailing `/` unless exact `"/"` or `"X:/"`
 pub fn normalize_cross_os_path(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\''))
-        .trim();
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'')).trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -183,18 +180,16 @@ pub fn parse_subagent_system_message(raw: &str) -> Option<SubagentMeta> {
 
     let sender_idx = msg_line.find("sender=")?;
     let after_sender = &msg_line[sender_idx + "sender=".len()..];
-    let sender = after_sender
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim();
+    let sender = after_sender.split_whitespace().next().unwrap_or("").trim();
 
     if sender.is_empty() || sender.eq_ignore_ascii_case("system") || sender.contains('/') {
         return None;
     }
 
     let brief = if let Some(content_rel) = after_sender.find("content=") {
-        after_sender[content_rel + "content=".len()..].trim().to_string()
+        after_sender[content_rel + "content=".len()..]
+            .trim()
+            .to_string()
     } else {
         inner.to_string()
     };
@@ -285,7 +280,10 @@ mod tests {
     fn parses_subagent_system_message_and_ignores_task_notifications() {
         let subagent = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:58:05Z sender=3f76f02a-6b39-49ed-aaf2-dac962aa7507 priority=MESSAGE_PRIORITY_HIGH content=Read ALL lines of `C:\\repo\\file.md`\n</SYSTEM_MESSAGE>";
         let meta = parse_subagent_system_message(subagent).unwrap();
-        assert_eq!(meta.parent_session_id, "3f76f02a-6b39-49ed-aaf2-dac962aa7507");
+        assert_eq!(
+            meta.parent_session_id,
+            "3f76f02a-6b39-49ed-aaf2-dac962aa7507"
+        );
         assert!(meta.brief.starts_with("Read ALL lines of"));
 
         let task_notif = "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T06:08:05Z sender=9e4b4597-dacf-4f2a-bdd4-64cff4ac6b1c/task-52 priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>";
