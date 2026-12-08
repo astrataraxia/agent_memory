@@ -1,6 +1,6 @@
 use crate::domain::{
-    ContextEvent, EventDetailResult, EventRow, SearchHit, SearchQuery, SessionContextResult,
-    SessionKind, SessionSummary, SortOrder,
+    ContextEvent, EventDetailResult, EventRow, SearchHit, SearchQuery, SearchResult,
+    SessionContextResult, SessionKind, SessionSummary, SortOrder,
 };
 use crate::ingest::normalize::{normalize_cross_os_path, sanitize_single_line};
 use crate::storage::Storage;
@@ -14,58 +14,113 @@ const MAX_SEARCH_LIMIT: usize = 50;
 
 impl Storage {
     pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>> {
+        self.search_with_meta(q).map(|res| res.hits)
+    }
+
+    pub fn search_with_meta(&self, q: &SearchQuery) -> Result<SearchResult> {
+        let parsed = parse_query(&q.query);
+        let hits = self.execute_search(q, &parsed, false)?;
+
+        let total_positive = parsed.positive_fts.len() + parsed.positive_short.len();
+        let can_relax = (parsed.positive_fts.len() >= 2 && parsed.positive_short.is_empty())
+            || total_positive >= 3;
+
+        if hits.is_empty() && can_relax {
+            let fallback_hits = self.execute_search(q, &parsed, true)?;
+            let relaxed_or = !fallback_hits.is_empty();
+            return Ok(SearchResult {
+                hits: fallback_hits,
+                relaxed_or,
+            });
+        }
+
+        Ok(SearchResult {
+            hits,
+            relaxed_or: false,
+        })
+    }
+
+    fn execute_search(
+        &self,
+        q: &SearchQuery,
+        parsed: &ParsedQuery,
+        relax_or: bool,
+    ) -> Result<Vec<SearchHit>> {
         let limit = if q.limit == 0 {
             DEFAULT_SEARCH_LIMIT
         } else {
             q.limit.min(MAX_SEARCH_LIMIT)
         };
 
-        let tokens = tokenize_query(&q.query);
-        let mut fts_tokens = Vec::new();
-        let mut short_tokens = Vec::new();
-
-        let mut all_tokens = Vec::new();
-
-        for tok in tokens {
-            if tok.chars().count() >= 3 {
-                all_tokens.push(tok.clone());
-                fts_tokens.push(tok);
-            } else if !tok.is_empty() {
-                all_tokens.push(tok.clone());
-                short_tokens.push(tok);
-            }
-        }
-
         let mut sql = String::new();
         let mut bind_values: Vec<Value> = Vec::new();
-        let use_fts = !fts_tokens.is_empty();
+        let use_fts = !parsed.positive_fts.is_empty();
 
         if use_fts {
-            let fts_match = fts_tokens
+            let fts_joiner = if relax_or { " OR " } else { " " };
+            let fts_match = parsed
+                .positive_fts
                 .iter()
                 .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(fts_joiner);
 
             sql.push_str(
-                "SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
+                "WITH fts_matches AS MATERIALIZED (
+                    SELECT rowid, bm25(events_fts) AS raw_bm25
+                    FROM events_fts
+                    WHERE events_fts MATCH ?
+                 )
+                 SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
                         s.title, s.project_path,
                         e.timestamp, e.role, e.event_type, e.tool_name,
                         e.content AS raw_content,
+                        e.content_size,
                         e.truncated,
-                        (bm25(events_fts) * CASE WHEN e.event_type = 'message' AND e.role IN ('user', 'assistant') THEN 1.35 ELSE 1.0 END) AS score
-                 FROM events_fts
-                 JOIN events e ON e.id = events_fts.rowid
-                 JOIN sessions s ON s.session_id = e.session_id
-                 WHERE events_fts MATCH ?",
+                        ((ABS(fts_matches.raw_bm25) / (1.0 + ABS(fts_matches.raw_bm25)) + 0.05)
+                         * CASE WHEN e.event_type = 'message' AND e.role IN ('user', 'assistant') THEN 1.35 ELSE 1.0 END
+                         * (1.0 + 0.35 / (1.0 + MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) / 30.0))",
             );
             bind_values.push(Value::Text(fts_match));
+
+            if let Some(first_tok) = parsed.all_positive.first() {
+                sql.push_str(
+                    " * CASE WHEN INSTR(LOWER(COALESCE(s.title, '')), LOWER(?)) > 0 THEN 1.2 ELSE 1.0 END",
+                );
+                bind_values.push(Value::Text(first_tok.clone()));
+            }
+
+            if q.project.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                if let Some(boost_proj) = q.boost_project.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let norm_boost = normalize_cross_os_path(boost_proj);
+                    if !norm_boost.is_empty() {
+                        sql.push_str(
+                            " * CASE WHEN LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\' THEN 1.5 ELSE 1.0 END",
+                        );
+                        bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_boost))));
+                    }
+                }
+            }
+
+            if relax_or {
+                sql.push_str(" * 0.5");
+            }
+
+            sql.push_str(
+                ") AS score
+                 FROM fts_matches
+                 JOIN events e ON e.id = fts_matches.rowid
+                 JOIN sessions s ON s.session_id = e.session_id
+                 WHERE 1=1",
+            );
         } else {
             sql.push_str(
                 "SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
                         s.title, s.project_path,
                         e.timestamp, e.role, e.event_type, e.tool_name,
                         e.content AS raw_content,
+                        e.content_size,
                         e.truncated,
                         0.0 AS score
                  FROM events e
@@ -74,9 +129,26 @@ impl Storage {
             );
         }
 
-        for short_tok in &short_tokens {
-            sql.push_str(" AND LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
-            bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+        if !relax_or {
+            for short_tok in &parsed.positive_short {
+                sql.push_str(" AND LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+            }
+        } else if !parsed.positive_short.is_empty() && !use_fts {
+            sql.push_str(" AND (");
+            for (idx, short_tok) in parsed.positive_short.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(" OR ");
+                }
+                sql.push_str("LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+            }
+            sql.push(')');
+        }
+
+        for neg_tok in &parsed.negatives {
+            sql.push_str(" AND LOWER(e.content) NOT LIKE LOWER(?) ESCAPE '\\'");
+            bind_values.push(Value::Text(format!("%{}%", escape_like(neg_tok))));
         }
 
         if let Some(agent) = q.source_agent.as_deref().filter(|s| !s.is_empty()) {
@@ -123,7 +195,7 @@ impl Storage {
 
         match (use_fts, q.sort) {
             (true, SortOrder::Relevance) => {
-                sql.push_str(" ORDER BY score ASC, e.timestamp DESC, e.id DESC");
+                sql.push_str(" ORDER BY score DESC, e.timestamp DESC, e.id DESC");
             }
             _ => {
                 sql.push_str(" ORDER BY e.timestamp DESC, e.id DESC");
@@ -149,7 +221,7 @@ impl Storage {
             .query_map(params_from_iter(bind_values.iter()), |row| {
                 let raw_content: String = row.get(11)?;
                 let kind_str: String = row.get(3)?;
-                let snippet = build_excerpt(&raw_content, &all_tokens, 260);
+                let snippet = build_excerpt(&raw_content, &parsed.all_positive, 260);
                 Ok(SearchHit {
                     event_id: row.get(0)?,
                     session_id: row.get(1)?,
@@ -163,8 +235,9 @@ impl Storage {
                     event_type: row.get(9)?,
                     tool_name: row.get(10)?,
                     snippet,
-                    truncated: row.get::<_, i64>(12)? != 0,
-                    score: row.get(13)?,
+                    content_size: row.get(12)?,
+                    truncated: row.get::<_, i64>(13)? != 0,
+                    score: row.get(14)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -196,7 +269,7 @@ impl Storage {
             .query_row(
                 "SELECT e.id, e.session_id, s.source_agent, e.external_id, e.seq, e.timestamp,
                         e.role, e.event_type, e.tool_name, e.content, e.content_size,
-                        e.truncated, e.source_file, e.source_line, e.metadata_json
+                        e.truncated, e.source_file, e.source_line, e.source_byte_offset, e.metadata_json
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
                  WHERE e.id = ?1",
@@ -217,7 +290,8 @@ impl Storage {
                         truncated: r.get::<_, i64>(11)? != 0,
                         source_file: r.get(12)?,
                         source_line: r.get(13)?,
-                        metadata_json: r.get(14)?,
+                        source_byte_offset: r.get(14)?,
+                        metadata_json: r.get(15)?,
                     })
                 },
             )
@@ -296,40 +370,73 @@ impl Storage {
         raw_events.extend(after_events);
 
         let budget = if max_chars == 0 { 8000 } else { max_chars };
-        let per_non_anchor_cap = (budget / raw_events.len().max(1)).clamp(400, 2500);
+        let non_anchor_count = raw_events.len().saturating_sub(1);
+        let anchor_len = raw_events
+            .iter()
+            .find(|ev| ev.id == anchor.id)
+            .map(|ev| ev.content.chars().count())
+            .unwrap_or(0);
+        let anchor_reserve = if non_anchor_count == 0 {
+            budget
+        } else {
+            (budget / 3).min(anchor_len).min(budget)
+        };
+        let per_non_anchor_cap = budget
+            .saturating_sub(anchor_reserve)
+            .checked_div(non_anchor_count)
+            .map(|per| per.clamp(80, 2500))
+            .unwrap_or(0);
+        let has_after = !raw_events.is_empty() && raw_events.last().is_some_and(|e| e.id != anchor.id);
+
         let mut used_chars = 0usize;
+        let mut seen_anchor = false;
         let mut truncated_by_budget = false;
         let mut events = Vec::with_capacity(raw_events.len());
 
         for mut ev in raw_events {
             ev.is_anchor = ev.id == anchor.id;
-            let char_len = ev.content.chars().count();
             let remaining = budget.saturating_sub(used_chars);
 
-            if remaining == 0 {
-                truncated_by_budget = true;
-                break;
+            if ev.is_anchor {
+                seen_anchor = true;
+                let cap = if has_after {
+                    remaining.min((budget / 2).max(anchor_reserve))
+                } else {
+                    remaining
+                };
+                let (clipped, did_clip) = clip_content_to_budget(&ev.content, ev.id, cap);
+                if did_clip {
+                    ev.content = clipped;
+                    ev.truncated = true;
+                    truncated_by_budget = true;
+                }
+                used_chars += ev.content.chars().count();
+                events.push(ev);
+                continue;
             }
 
-            let cap = if ev.is_anchor {
-                remaining
+            let avail = if !seen_anchor {
+                remaining.saturating_sub(anchor_reserve)
             } else {
-                remaining.min(per_non_anchor_cap)
+                remaining
             };
 
-            if char_len > cap {
-                ev.content = format!(
-                    "{}… [clipped; call get_event_detail({}) for full content]",
-                    ev.content.chars().take(cap).collect::<String>(),
-                    ev.id
-                );
-                ev.truncated = true;
+            if avail == 0 {
                 truncated_by_budget = true;
-                used_chars += cap;
-            } else {
-                used_chars += char_len;
+                if seen_anchor {
+                    break;
+                }
+                continue;
             }
 
+            let cap = avail.min(per_non_anchor_cap);
+            let (clipped, did_clip) = clip_content_to_budget(&ev.content, ev.id, cap);
+            if did_clip {
+                ev.content = clipped;
+                ev.truncated = true;
+                truncated_by_budget = true;
+            }
+            used_chars += ev.content.chars().count();
             events.push(ev);
         }
 
@@ -352,14 +459,34 @@ impl Storage {
     where
         F: FnOnce(&str, i64) -> Option<String>,
     {
+        self.get_event_detail_with_offset(
+            event_id,
+            offset,
+            limit,
+            load_full_from_source,
+            |file, _byte_offset, line| line.and_then(|ln| source_loader(file, ln)),
+        )
+    }
+
+    pub fn get_event_detail_with_offset<F>(
+        &self,
+        event_id: i64,
+        offset: usize,
+        limit: usize,
+        load_full_from_source: bool,
+        source_loader: F,
+    ) -> Result<EventDetailResult>
+    where
+        F: FnOnce(&str, Option<i64>, Option<i64>) -> Option<String>,
+    {
         let row = self
             .get_event(event_id)?
             .ok_or_else(|| anyhow!("event_id {} not found", event_id))?;
 
         let mut loaded_from_source = false;
         let full_content = if load_full_from_source && row.truncated {
-            if let (Some(file), Some(line)) = (row.source_file.as_deref(), row.source_line) {
-                if let Some(raw) = source_loader(file, line) {
+            if let Some(file) = row.source_file.as_deref() {
+                if let Some(raw) = source_loader(file, row.source_byte_offset, row.source_line) {
                     loaded_from_source = true;
                     raw
                 } else {
@@ -505,6 +632,22 @@ fn inclusive_date_upper_bound(date_to: &str) -> String {
     }
 }
 
+fn clip_content_to_budget(content: &str, event_id: i64, cap: usize) -> (String, bool) {
+    if content.chars().count() <= cap {
+        return (content.to_string(), false);
+    }
+    let suffix = format!(
+        "… [clipped; call get_event_detail({}) for full content]",
+        event_id
+    );
+    let suffix_len = suffix.chars().count();
+    if cap <= suffix_len {
+        return (content.chars().take(cap).collect(), true);
+    }
+    let body: String = content.chars().take(cap - suffix_len).collect();
+    (format!("{}{}", body, suffix), true)
+}
+
 fn map_context_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEvent> {
     Ok(ContextEvent {
         id: r.get(0)?,
@@ -517,6 +660,119 @@ fn map_context_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEvent> {
         is_anchor: false,
         truncated: r.get::<_, i64>(7)? != 0,
     })
+}
+
+#[derive(Debug, Default)]
+struct ParsedQuery {
+    positive_fts: Vec<String>,
+    positive_short: Vec<String>,
+    negatives: Vec<String>,
+    all_positive: Vec<String>,
+}
+
+fn parse_query(input: &str) -> ParsedQuery {
+    let mut raw_tokens: Vec<(String, bool, String)> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut token_quoted = false;
+    let mut token_negated = false;
+
+    for ch in input.chars() {
+        match ch {
+            '"' => {
+                if !in_quotes {
+                    if current == "-" {
+                        token_negated = true;
+                        current.clear();
+                    }
+                    in_quotes = true;
+                    token_quoted = true;
+                } else {
+                    in_quotes = false;
+                    let trimmed = current.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let literal = if token_negated {
+                            format!("-{}", trimmed)
+                        } else {
+                            trimmed.clone()
+                        };
+                        raw_tokens.push((trimmed, token_negated, literal));
+                    }
+                    current.clear();
+                    token_quoted = false;
+                    token_negated = false;
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                let trimmed = current.trim().to_string();
+                if !trimmed.is_empty() {
+                    if !token_quoted && !token_negated && trimmed.starts_with('-') && trimmed.len() > 1
+                    {
+                        let body = trimmed[1..].to_string();
+                        raw_tokens.push((body, true, trimmed));
+                    } else {
+                        let literal = if token_negated {
+                            format!("-{}", trimmed)
+                        } else {
+                            trimmed.clone()
+                        };
+                        raw_tokens.push((trimmed, token_negated, literal));
+                    }
+                }
+                current.clear();
+                token_quoted = false;
+                token_negated = false;
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    let trimmed = current.trim().to_string();
+    if !trimmed.is_empty() {
+        if !token_quoted && !token_negated && trimmed.starts_with('-') && trimmed.len() > 1 {
+            let body = trimmed[1..].to_string();
+            raw_tokens.push((body, true, trimmed));
+        } else {
+            let literal = if token_negated {
+                format!("-{}", trimmed)
+            } else {
+                trimmed.clone()
+            };
+            raw_tokens.push((trimmed, token_negated, literal));
+        }
+    }
+
+    let mut parsed = ParsedQuery::default();
+    let mut neg_literals = Vec::new();
+
+    for (val, is_neg, literal) in raw_tokens {
+        if is_neg {
+            parsed.negatives.push(val);
+            neg_literals.push(literal);
+        } else {
+            push_positive_token(&mut parsed, val);
+        }
+    }
+
+    if parsed.positive_fts.is_empty() && parsed.positive_short.is_empty() && !neg_literals.is_empty()
+    {
+        parsed.negatives.clear();
+        for lit in neg_literals {
+            push_positive_token(&mut parsed, lit);
+        }
+    }
+
+    parsed
+}
+
+fn push_positive_token(parsed: &mut ParsedQuery, tok: String) {
+    if tok.chars().count() >= 3 {
+        parsed.all_positive.push(tok.clone());
+        parsed.positive_fts.push(tok);
+    } else if !tok.is_empty() {
+        parsed.all_positive.push(tok.clone());
+        parsed.positive_short.push(tok);
+    }
 }
 
 pub fn tokenize_query(input: &str) -> Vec<String> {
@@ -650,6 +906,7 @@ mod tests {
                 truncated: false,
                 source_file: None,
                 source_line: None,
+                source_byte_offset: None,
                 metadata_json: None,
             },
             EventInput {
@@ -665,6 +922,7 @@ mod tests {
                 truncated: false,
                 source_file: None,
                 source_line: None,
+                source_byte_offset: None,
                 metadata_json: None,
             },
         ];
@@ -742,37 +1000,40 @@ mod tests {
             truncated: false,
             source_file: None,
             source_line: None,
+            source_byte_offset: None,
             metadata_json: None,
         }];
         storage.write_batch(Some(&session), &events, None).unwrap();
 
-        for tricky in [
-            "AND OR NOT",
-            "C++",
-            "std::io::Error",
-            "\"unclosed quote",
-            "***",
-            "100%",
-            "%",
-            "_",
-            "",
-        ] {
+        for expected_hit in ["AND OR NOT", "C++", "std::io::Error", "100%", "%", "_"] {
+            let hits = storage
+                .search(&SearchQuery {
+                    query: expected_hit.into(),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "query '{}' should actually match the indexed event",
+                expected_hit
+            );
+        }
+
+        for non_error_only in ["\"unclosed quote", "***", ""] {
             let res = storage.search(&SearchQuery {
-                query: tricky.into(),
+                query: non_error_only.into(),
                 limit: 10,
                 ..Default::default()
             });
-            assert!(res.is_ok(), "query '{}' should not fail: {:?}", tricky, res.err());
+            assert!(
+                res.is_ok(),
+                "query '{}' should not fail: {:?}",
+                non_error_only,
+                res.err()
+            );
         }
-
-        let pct_hits = storage
-            .search(&SearchQuery {
-                query: "%".into(),
-                limit: 10,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(pct_hits.len(), 1);
     }
 
     #[test]
@@ -802,6 +1063,7 @@ mod tests {
             truncated: false,
             source_file: None,
             source_line: None,
+            source_byte_offset: None,
             metadata_json: None,
         }];
         storage.write_batch(Some(&session), &events, None).unwrap();
@@ -843,6 +1105,7 @@ mod tests {
                 truncated: false,
                 source_file: None,
                 source_line: None,
+                source_byte_offset: None,
                 metadata_json: None,
             })
             .collect();
@@ -851,13 +1114,77 @@ mod tests {
         let ctx = storage.get_session_context(3, 2, 2, 1500).unwrap();
         assert!(ctx.truncated_by_budget);
         assert!(ctx.events.iter().any(|e| e.id == 3 && e.is_anchor));
-        assert!(ctx.events.iter().filter(|e| e.is_anchor).count() == 1);
+        assert_eq!(ctx.events.iter().filter(|e| e.is_anchor).count(), 1);
+        let total_chars: usize = ctx.events.iter().map(|e| e.content.chars().count()).sum();
+        assert!(
+            total_chars <= 1500,
+            "total context chars {} must not exceed budget 1500",
+            total_chars
+        );
 
         let exact = storage.get_session_context(3, 1, 1, 32000).unwrap();
         assert_eq!(exact.events.len(), 3);
+        assert!(!exact.truncated_by_budget);
         assert_eq!(
             exact.events.iter().map(|e| e.id).collect::<Vec<_>>(),
             vec![2, 3, 4]
         );
+    }
+
+    #[test]
+    fn session_context_never_drops_anchor_even_with_many_before_events_and_tight_budget() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let session = SessionRecord {
+            session_id: "s-tight".into(),
+            source_agent: "antigravity".into(),
+            session_kind: None,
+            parent_session_id: None,
+            project_path: None,
+            title: Some("타이트 예산 테스트".into()),
+            started_at: "2026-12-07T00:00:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+        };
+        let events: Vec<EventInput> = (0..10)
+            .map(|i| EventInput {
+                session_id: "s-tight".into(),
+                external_id: format!("tight:{}", i),
+                seq: i * 100,
+                timestamp: format!("2026-12-07T00:{:02}:00Z", i),
+                role: Role::Assistant,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: format!("EV_{}_ANCHOR_CHECK {}", i, "가나다라마".repeat(200)),
+                content_size: 3000,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            })
+            .collect();
+        storage.write_batch(Some(&session), &events, None).unwrap();
+
+        // 7 before events + anchor(8) + 2 after events under a tight 800-char budget
+        let ctx = storage.get_session_context(8, 7, 2, 800).unwrap();
+        assert!(ctx.truncated_by_budget);
+        let anchor = ctx
+            .events
+            .iter()
+            .find(|e| e.id == 8 && e.is_anchor)
+            .expect("anchor must never be dropped by preceding events");
+        assert!(anchor.content.contains("EV_7_ANCHOR_CHECK"));
+        let total_chars: usize = ctx.events.iter().map(|e| e.content.chars().count()).sum();
+        assert!(
+            total_chars <= 800,
+            "total chars {} exceeded tight budget 800",
+            total_chars
+        );
+
+        // before=0, after=0 returns only the anchor
+        let solo = storage.get_session_context(8, 0, 0, 500).unwrap();
+        assert_eq!(solo.events.len(), 1);
+        assert_eq!(solo.events[0].id, 8);
+        assert!(solo.events[0].is_anchor);
+        assert!(solo.events[0].content.chars().count() <= 500);
     }
 }

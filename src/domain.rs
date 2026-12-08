@@ -127,6 +127,7 @@ pub struct EventInput {
     pub truncated: bool,
     pub source_file: Option<String>,
     pub source_line: Option<i64>,
+    pub source_byte_offset: Option<i64>,
     pub metadata_json: Option<String>,
 }
 
@@ -146,6 +147,7 @@ pub struct EventRow {
     pub truncated: bool,
     pub source_file: Option<String>,
     pub source_line: Option<i64>,
+    pub source_byte_offset: Option<i64>,
     pub metadata_json: Option<String>,
 }
 
@@ -162,6 +164,7 @@ pub struct SearchQuery {
     pub query: String,
     pub source_agent: Option<String>,
     pub project: Option<String>,
+    pub boost_project: Option<String>,
     pub session_id: Option<String>,
     pub role: Option<Role>,
     pub event_type: Option<EventType>,
@@ -179,6 +182,7 @@ impl Default for SearchQuery {
             query: String::new(),
             source_agent: None,
             project: None,
+            boost_project: None,
             session_id: None,
             role: None,
             event_type: None,
@@ -206,8 +210,37 @@ pub struct SearchHit {
     pub event_type: String,
     pub tool_name: Option<String>,
     pub snippet: String,
+    pub content_size: i64,
     pub truncated: bool,
     pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub hits: Vec<SearchHit>,
+    pub relaxed_or: bool,
+}
+
+pub fn estimate_tokens(content_size_bytes: i64) -> i64 {
+    ((content_size_bytes.max(0) + 3) / 4).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_str_rejects_invalid_variants_and_estimate_tokens_handles_edges() {
+        assert!("invalid".parse::<SessionKind>().is_err());
+        assert!("invalid".parse::<Role>().is_err());
+        assert!("invalid".parse::<EventType>().is_err());
+
+        assert_eq!(estimate_tokens(-100), 1);
+        assert_eq!(estimate_tokens(0), 1);
+        assert_eq!(estimate_tokens(1), 1);
+        assert_eq!(estimate_tokens(4), 1);
+        assert_eq!(estimate_tokens(5), 2);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

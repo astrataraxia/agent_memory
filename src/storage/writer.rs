@@ -12,6 +12,8 @@ pub struct CursorRecord {
     pub line_number: u64,
     pub file_mtime_ms: i64,
     pub file_size: u64,
+    pub head_sha: Option<String>,
+    pub tail_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,7 +39,7 @@ impl Storage {
         let row = self
             .conn()
             .query_row(
-                "SELECT file_path, source_agent, session_id, byte_offset, line_number, file_mtime_ms, file_size
+                "SELECT file_path, source_agent, session_id, byte_offset, line_number, file_mtime_ms, file_size, head_sha, tail_sha
                  FROM ingest_cursors
                  WHERE file_path = ?1",
                 params![file_path],
@@ -50,6 +52,8 @@ impl Storage {
                         line_number: r.get::<_, i64>(4)? as u64,
                         file_mtime_ms: r.get(5)?,
                         file_size: r.get::<_, i64>(6)? as u64,
+                        head_sha: r.get(7)?,
+                        tail_sha: r.get(8)?,
                     })
                 },
             )
@@ -95,8 +99,8 @@ impl Storage {
                 "INSERT OR IGNORE INTO events (
                     session_id, external_id, seq, timestamp, role, event_type,
                     tool_name, content, content_size, truncated, source_file,
-                    source_line, metadata_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    source_line, source_byte_offset, metadata_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
 
             for ev in events {
@@ -113,6 +117,7 @@ impl Storage {
                     if ev.truncated { 1i64 } else { 0i64 },
                     ev.source_file,
                     ev.source_line,
+                    ev.source_byte_offset,
                     ev.metadata_json,
                 ])?;
                 if changed > 0 {
@@ -128,8 +133,8 @@ impl Storage {
             tx.execute(
                 "INSERT INTO ingest_cursors (
                     file_path, source_agent, session_id, byte_offset, line_number,
-                    file_mtime_ms, file_size, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    file_mtime_ms, file_size, head_sha, tail_sha, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(file_path) DO UPDATE SET
                     source_agent = excluded.source_agent,
                     session_id = COALESCE(excluded.session_id, ingest_cursors.session_id),
@@ -137,6 +142,8 @@ impl Storage {
                     line_number = excluded.line_number,
                     file_mtime_ms = excluded.file_mtime_ms,
                     file_size = excluded.file_size,
+                    head_sha = excluded.head_sha,
+                    tail_sha = excluded.tail_sha,
                     updated_at = excluded.updated_at",
                 params![
                     cur.file_path,
@@ -146,6 +153,8 @@ impl Storage {
                     cur.line_number as i64,
                     cur.file_mtime_ms,
                     cur.file_size as i64,
+                    cur.head_sha,
+                    cur.tail_sha,
                     now,
                 ],
             )?;

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 1;
 
 pub struct Storage {
     conn: Connection,
@@ -179,10 +179,6 @@ fn configure_connection(conn: &Connection) -> Result<()> {
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version >= SCHEMA_VERSION {
-        return Ok(());
-    }
-
     if version < 1 {
         conn.execute_batch(
             "
@@ -203,20 +199,21 @@ fn migrate(conn: &Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 
             CREATE TABLE IF NOT EXISTS events (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id    TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-                external_id   TEXT NOT NULL UNIQUE,
-                seq           INTEGER NOT NULL,
-                timestamp     TEXT NOT NULL,
-                role          TEXT NOT NULL,
-                event_type    TEXT NOT NULL,
-                tool_name     TEXT,
-                content       TEXT NOT NULL,
-                content_size  INTEGER NOT NULL,
-                truncated     INTEGER NOT NULL DEFAULT 0,
-                source_file   TEXT,
-                source_line   INTEGER,
-                metadata_json TEXT
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id         TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                external_id        TEXT NOT NULL UNIQUE,
+                seq                INTEGER NOT NULL,
+                timestamp          TEXT NOT NULL,
+                role               TEXT NOT NULL,
+                event_type         TEXT NOT NULL,
+                tool_name          TEXT,
+                content            TEXT NOT NULL,
+                content_size       INTEGER NOT NULL,
+                truncated          INTEGER NOT NULL DEFAULT 0,
+                source_file        TEXT,
+                source_line        INTEGER,
+                source_byte_offset INTEGER,
+                metadata_json      TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
@@ -251,6 +248,8 @@ fn migrate(conn: &Connection) -> Result<()> {
                 line_number   INTEGER NOT NULL,
                 file_mtime_ms INTEGER NOT NULL,
                 file_size     INTEGER NOT NULL,
+                head_sha      TEXT,
+                tail_sha      TEXT,
                 updated_at    TEXT NOT NULL
             );
 
@@ -264,19 +263,31 @@ fn migrate(conn: &Connection) -> Result<()> {
             ",
         )
         .context("failed to execute initial SQLite schema migration")?;
-    } else if version == 1 {
-        conn.execute_batch(
-            "
-            ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'user';
-            ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;
-            CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(session_kind, updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
-            ",
-        )
-        .context("failed to migrate SQLite schema from v1 to v2")?;
+        conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])?;
+    } else {
+        // Idempotently ensure newer optional columns exist on pre-existing local DBs.
+        ensure_column(conn, "events", "source_byte_offset", "INTEGER")?;
+        ensure_column(conn, "ingest_cursors", "head_sha", "TEXT")?;
+        ensure_column(conn, "ingest_cursors", "tail_sha", "TEXT")?;
     }
 
-    conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, col_def),
+        [],
+    )
+    .with_context(|| format!("failed to add column {}.{}", table, column))?;
     Ok(())
 }
 
