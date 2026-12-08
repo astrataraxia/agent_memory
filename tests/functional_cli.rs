@@ -90,14 +90,31 @@ fn cli_full_lifecycle_subcommands() {
     assert_eq!(detail["loaded_from_source"], true);
     assert!(detail["content"].as_str().unwrap().contains(mid_needle));
 
-    // 9. human-readable search & stats exit 0
+    // 9. human-readable search, sessions, context, detail, stats, compact exit 0
     let (ok, out, err) = run_cli(&env, &["search", "메모리 락", "--no-sync"]);
     assert!(ok, "human search failed: {}", err);
     assert!(out.contains("antigravity"));
 
+    let (ok, out, err) = run_cli(&env, &["sessions", "--no-sync"]);
+    assert!(ok, "human sessions failed: {}", err);
+    assert!(out.contains("3 events"));
+
+    let (ok, out, err) = run_cli(&env, &["context", &tool_ev_id]);
+    assert!(ok, "human context failed: {}", err);
+    assert!(out.contains(&format!(">>> [#{}]", tool_ev_id)));
+
+    let (ok, out, err) = run_cli(&env, &["detail", &tool_ev_id, "--full", "--limit", "64000"]);
+    assert!(ok, "human detail failed: {}", err);
+    assert!(out.contains("[loaded from original transcript]"));
+    assert!(out.contains(mid_needle));
+
     let (ok, out, err) = run_cli(&env, &["stats"]);
     assert!(ok, "human stats failed: {}", err);
     assert!(out.contains("Events   : 3"));
+
+    let (ok, out, err) = run_cli(&env, &["compact"]);
+    assert!(ok, "human compact failed: {}", err);
+    assert!(out.contains("Compacted "));
 
     // 10. compact --json preserves search integrity
     let (ok, out, err) = run_cli(&env, &["--json", "compact"]);
@@ -119,4 +136,48 @@ fn cli_full_lifecycle_subcommands() {
     let stats2: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(stats2["session_count"], 0);
     assert_eq!(stats2["excluded_session_count"], 1);
+}
+
+#[test]
+fn cli_negative_errors_force_sync_and_empty_db() {
+    let env = FixtureEnv::new();
+
+    // Empty DB search and sessions exit 0 cleanly
+    let (ok, out, err) = run_cli(&env, &["search", "nothing", "--no-sync"]);
+    assert!(ok, "empty search failed: {}", err);
+    assert!(out.contains("No matches found."));
+
+    let (ok, out, err) = run_cli(&env, &["sessions", "--no-sync"]);
+    assert!(ok, "empty sessions failed: {}", err);
+    assert!(out.contains("No sessions indexed yet."));
+
+    // Invalid --role returns non-zero exit code
+    let (ok, _, err) = run_cli(&env, &["search", "test", "--role", "bogus", "--no-sync"]);
+    assert!(!ok, "invalid --role should fail");
+    assert!(err.contains("invalid role"));
+
+    // sync --force rebuilds synced rows while preserving excluded_sessions
+    env.write_session_lines(
+        "sess-keep-force",
+        &[user_line(0, "2026-12-07T10:00:00Z", "FORCE_SYNC_KEEP")],
+    );
+    env.write_session_lines(
+        "sess-drop-force",
+        &[user_line(0, "2026-12-07T10:01:00Z", "FORCE_SYNC_EXCLUDED")],
+    );
+    let (ok, _, err) = run_cli(&env, &["sync"]);
+    assert!(ok, "initial sync failed: {}", err);
+    let (ok, _, err) = run_cli(&env, &["delete-session", "sess-drop-force", "--exclude"]);
+    assert!(ok, "delete-session failed: {}", err);
+
+    let (ok, out, err) = run_cli(&env, &["--json", "sync", "--force"]);
+    assert!(ok, "force sync failed: {}", err);
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["events_inserted"], 1);
+
+    let (ok, out, _) = run_cli(&env, &["--json", "stats"]);
+    assert!(ok);
+    let stats: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(stats["session_count"], 1);
+    assert_eq!(stats["excluded_session_count"], 1);
 }

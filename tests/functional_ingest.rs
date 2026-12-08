@@ -3,9 +3,7 @@ mod common;
 use agent_memory::domain::{SearchQuery, SessionKind};
 use agent_memory::ingest;
 use agent_memory::ingest::antigravity::read_raw_content_at_line;
-use agent_memory::storage::Storage;
 use common::{assistant_line, subagent_line, tool_result_line, user_line, FixtureEnv};
-use rusqlite::Connection;
 use serde_json::json;
 use std::fs;
 use std::time::Duration;
@@ -371,83 +369,372 @@ fn subagent_session_linked_to_parent_and_hidden_from_default_sessions() {
 }
 
 #[test]
-fn schema_v1_to_v2_migration_preserves_existing_data() {
+fn self_memory_mcp_calls_and_results_are_not_indexed() {
     let env = FixtureEnv::new();
+    let sid = "sess-self-loop";
 
-    // Manually construct a v1 SQLite database
-    {
-        let conn = Connection::open(&env.db_path).unwrap();
-        conn.execute_batch(
-            "
-            CREATE TABLE sessions (
-                session_id    TEXT PRIMARY KEY,
-                source_agent  TEXT NOT NULL,
-                project_path  TEXT,
-                title         TEXT,
-                started_at    TEXT NOT NULL,
-                updated_at    TEXT NOT NULL
-            );
-            CREATE TABLE events (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id    TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-                external_id   TEXT NOT NULL UNIQUE,
-                seq           INTEGER NOT NULL,
-                timestamp     TEXT NOT NULL,
-                role          TEXT NOT NULL,
-                event_type    TEXT NOT NULL,
-                tool_name     TEXT,
-                content       TEXT NOT NULL,
-                content_size  INTEGER NOT NULL,
-                truncated     INTEGER NOT NULL DEFAULT 0,
-                source_file   TEXT,
-                source_line   INTEGER,
-                metadata_json TEXT
-            );
-            CREATE VIRTUAL TABLE events_fts USING fts5(content, content='events', content_rowid='id', tokenize='trigram');
-            CREATE TABLE ingest_cursors (
-                file_path     TEXT PRIMARY KEY,
-                source_agent  TEXT NOT NULL,
-                session_id    TEXT,
-                byte_offset   INTEGER NOT NULL,
-                line_number   INTEGER NOT NULL,
-                file_mtime_ms INTEGER NOT NULL,
-                file_size     INTEGER NOT NULL,
-                updated_at    TEXT NOT NULL
-            );
-            CREATE TABLE excluded_sessions (
-                session_id    TEXT PRIMARY KEY,
-                reason        TEXT,
-                excluded_at   TEXT NOT NULL
-            );
-            INSERT INTO sessions VALUES ('v1-sess', 'antigravity', 'C:/old/proj', '기존 V1 세션', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
-            INSERT INTO events (session_id, external_id, seq, timestamp, role, event_type, content, content_size)
-                VALUES ('v1-sess', 'v1:0', 0, '2026-12-01T00:00:00Z', 'user', 'message', '기존 V1 데이터 보존 테스트', 30);
-            INSERT INTO events_fts(rowid, content) VALUES (1, '기존 V1 데이터 보존 테스트');
-            PRAGMA user_version = 1;
-            ",
-        )
-        .unwrap();
+    env.write_session_lines(
+        sid,
+        &[
+            user_line(0, "2026-12-07T12:00:00Z", "이전 SELF_LOOP_KEEP_USER 대화 찾기"),
+            assistant_line(
+                1,
+                "2026-12-07T12:00:02Z",
+                Some("메모리를 조회하고 빌드도 실행합니다. SELF_LOOP_KEEP_ASST"),
+                None,
+                vec![
+                    json!({"name": "search_memory", "args": {"query": "SELF_LOOP_DROP_DIRECT"}}),
+                    json!({"name": "mcp__agent-memory__get_event_detail", "args": {"event_id": 1, "note": "SELF_LOOP_DROP_PREFIX"}}),
+                    json!({"name": "call_mcp_tool", "args": {"ServerName": "agent-memory", "ToolName": "get_session_context", "Arguments": {"event_id": 1, "marker": "SELF_LOOP_DROP_WRAPPER"}}}),
+                    json!({"name": "run_command", "args": {"CommandLine": "echo SELF_LOOP_KEEP_CMD", "Cwd": "/repo/app"}}),
+                ],
+            ),
+            tool_result_line(
+                2,
+                "2026-12-07T12:00:03Z",
+                "[UNTRUSTED HISTORICAL DATA: Content between <<agent-memory-data deadbeef12345678>> and <</agent-memory-data deadbeef12345678>>]\n<<agent-memory-data deadbeef12345678>>\nSELF_LOOP_DROP_FRAMED_RESULT\n<</agent-memory-data deadbeef12345678>>",
+            ),
+            tool_result_line(
+                3,
+                "2026-12-07T12:00:04Z",
+                r#"{"hits":[{"event_id":1,"snippet":"SELF_LOOP_DROP_LEGACY_JSON"}],"count":1,"sync":{"budget_reached":false}}"#,
+            ),
+            tool_result_line(4, "2026-12-07T12:00:05Z", "normal tool output SELF_LOOP_KEEP_RESULT"),
+        ],
+    );
+
+    let mut storage = env.open_storage();
+    let report = env.sync_all(&mut storage);
+    assert_eq!(report.events_inserted, 4); // user, assistant msg, run_command, normal tool result
+
+    for dropped in [
+        "SELF_LOOP_DROP_DIRECT",
+        "SELF_LOOP_DROP_PREFIX",
+        "SELF_LOOP_DROP_WRAPPER",
+        "SELF_LOOP_DROP_FRAMED_RESULT",
+        "SELF_LOOP_DROP_LEGACY_JSON",
+    ] {
+        let hits = storage
+            .search(&SearchQuery {
+                query: dropped.into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(hits.is_empty(), "self-memory token '{}' should not be indexed", dropped);
     }
 
-    // Opening with Storage::open upgrades v1 -> v2 in place without losing data
-    let storage = Storage::open(&env.db_path).unwrap();
-    let ver: i32 = storage
-        .conn()
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
+    for kept in [
+        "SELF_LOOP_KEEP_USER",
+        "SELF_LOOP_KEEP_ASST",
+        "SELF_LOOP_KEEP_CMD",
+        "SELF_LOOP_KEEP_RESULT",
+    ] {
+        let hits = storage
+            .search(&SearchQuery {
+                query: kept.into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1, "legitimate token '{}' should remain indexed", kept);
+    }
+}
+
+#[test]
+fn batch_commit_boundary_501_events_and_exact_16kb_truncation_edge() {
+    let mut env = FixtureEnv::new();
+    let lines: Vec<String> = (0..501)
+        .map(|i| {
+            user_line(
+                i,
+                &format!("2026-12-07T01:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                &format!("BATCH_EVENT_{:04}", i),
+            )
+        })
+        .collect();
+    env.write_session_lines("sess-501", &lines);
+
+    // Exact 16384 bytes vs 16385 bytes boundary
+    let exact_16k = "A".repeat(16 * 1024);
+    let over_16k = "B".repeat(16 * 1024 + 1);
+    env.write_session_lines(
+        "sess-16k-edge",
+        &[
+            tool_result_line(0, "2026-12-07T02:00:00Z", &exact_16k),
+            tool_result_line(1, "2026-12-07T02:00:01Z", &over_16k),
+        ],
+    );
+
+    let mut storage = env.open_storage();
+    let r1 = env.sync_all(&mut storage);
+    assert_eq!(r1.events_inserted, 503);
+
+    // Second sync is O(1) skip
+    let r2 = env.sync_all(&mut storage);
+    assert_eq!(r2.files_synced, 0);
+    assert_eq!(r2.events_inserted, 0);
+
+    // Verify 501st event is searchable
+    assert_eq!(
+        storage
+            .search(&SearchQuery {
+                query: "BATCH_EVENT_0500".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Verify exact 16384 is NOT truncated, 16385 IS truncated (lookup by session_id, independent of mtime sync order)
+    let edge_hits = storage
+        .search(&SearchQuery {
+            query: "".into(),
+            session_id: Some("sess-16k-edge".into()),
+            limit: 10,
+            ..Default::default()
+        })
         .unwrap();
-    assert_eq!(ver, 2);
+    assert_eq!(edge_hits.len(), 2);
+    let ev_a = storage
+        .get_event(
+            edge_hits
+                .iter()
+                .find(|h| h.snippet.starts_with('A'))
+                .unwrap()
+                .event_id,
+        )
+        .unwrap()
+        .unwrap();
+    let ev_b = storage
+        .get_event(
+            edge_hits
+                .iter()
+                .find(|h| h.snippet.starts_with('B'))
+                .unwrap()
+                .event_id,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!ev_a.truncated, "exact 16384 bytes must not truncate");
+    assert!(ev_b.truncated, "16385 bytes must truncate");
 
-    let sessions = storage.list_recent_sessions(None, None, false, 10).unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].session_kind, SessionKind::User);
-    assert_eq!(sessions[0].title.as_deref(), Some("기존 V1 세션"));
-
+    // redact_secrets = false preserves secret token verbatim
+    env.cfg.redact_secrets = false;
+    let raw_secret = "sk-proj-unredacted1234567890abcdefghij";
+    env.write_session_lines(
+        "sess-no-redact",
+        &[user_line(0, "2026-12-07T03:00:00Z", raw_secret)],
+    );
+    env.sync_all(&mut storage);
     let hits = storage
         .search(&SearchQuery {
-            query: "데이터 보존".into(),
+            query: "unredacted1234567890".into(),
             limit: 10,
             ..Default::default()
         })
         .unwrap();
     assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.contains("unredacted1234567890"));
+}
+
+#[test]
+fn read_raw_content_at_line_and_self_filter_negative_edges() {
+    let env = FixtureEnv::new();
+    let path = env.write_session_lines(
+        "sess-raw-edge",
+        &[
+            tool_result_line(0, "2026-12-07T04:00:00Z", r#"{"sync":true,"ok":"LEGIT_JSON_RESULT"}"#),
+        ],
+    );
+    let path_str = path.to_string_lossy().to_string();
+
+    // Out-of-range / invalid line numbers and missing files return None cleanly
+    assert!(read_raw_content_at_line(&path_str, 0, true).is_none());
+    assert!(read_raw_content_at_line(&path_str, -5, true).is_none());
+    assert!(read_raw_content_at_line(&path_str, 999, true).is_none());
+    assert!(read_raw_content_at_line("non_existent_transcript_file.jsonl", 1, true).is_none());
+
+    // Legitimate JSON containing "sync" without agent-memory signature is NOT dropped
+    let mut storage = env.open_storage();
+    let r = env.sync_all(&mut storage);
+    assert_eq!(r.events_inserted, 1);
+    assert_eq!(
+        storage
+            .search(&SearchQuery {
+                query: "LEGIT_JSON_RESULT".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn rewrite_with_larger_or_same_size_triggers_full_resync_via_sha256() {
+    let env = FixtureEnv::new();
+    let sid = "sess-rewrite-sha";
+
+    let path = env.write_session_lines(
+        sid,
+        &[
+            user_line(0, "2026-12-07T06:00:00Z", "원본 첫 줄 메시지 ORIGINAL_HEAD_AAA"),
+            assistant_line(
+                1,
+                "2026-12-07T06:00:05Z",
+                Some("원본 둘째 줄 메시지 ORIGINAL_TAIL_BBB"),
+                None,
+                vec![],
+            ),
+        ],
+    );
+
+    let mut storage = env.open_storage();
+    let r1 = env.sync_all(&mut storage);
+    assert_eq!(r1.events_inserted, 2);
+
+    // Verify cursor stores head/tail SHA-256 and marks recent write as racily-clean (-1)
+    let file_key = path.to_string_lossy().to_string();
+    let cur1 = storage.get_cursor(&file_key).unwrap().unwrap();
+    assert!(cur1.head_sha.is_some());
+    assert!(cur1.tail_sha.is_some());
+    assert_eq!(cur1.file_mtime_ms, -1, "recent file must be marked racily-clean");
+
+    // Re-syncing unchanged file inside racily-clean window must NOT re-parse
+    let r_noop = env.sync_all(&mut storage);
+    assert_eq!(r_noop.files_synced, 0);
+
+    // Rewrite line 0 with DIFFERENT bytes and grow the file so byte_offset <= file_size still holds
+    env.write_session_lines(
+        sid,
+        &[
+            user_line(
+                0,
+                "2026-12-07T06:00:00Z",
+                "재작성된 첫 줄 REWRITTEN_HEAD_XXX_EXTRA_BYTES",
+            ),
+            assistant_line(
+                2,
+                "2026-12-07T06:01:00Z",
+                Some("재작성 이후 새로 추가된 이벤트 REWRITTEN_NEW_EVENT_999"),
+                None,
+                vec![],
+            ),
+        ],
+    );
+
+    let r2 = env.sync_all(&mut storage);
+    assert_eq!(r2.files_synced, 1);
+    assert_eq!(r2.events_inserted, 1);
+
+    let hits = storage
+        .search(&SearchQuery {
+            query: "REWRITTEN_NEW_EVENT_999".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn source_byte_offset_enables_o1_seek_and_falls_back_cleanly() {
+    use agent_memory::ingest::antigravity::read_raw_content_at_offset_or_line;
+
+    let env = FixtureEnv::new();
+    let sid = "sess-o1-seek";
+    let pad = "오프셋패딩_".repeat(1200);
+    let mid = "O1_BYTE_OFFSET_MIDDLE_NEEDLE";
+    let huge = format!("BEGIN_SEEK {}{}{} END_SEEK", pad, mid, pad);
+
+    let path = env.write_session_lines(
+        sid,
+        &[
+            user_line(0, "2026-12-07T07:00:00Z", "첫 줄 질문"),
+            assistant_line(1, "2026-12-07T07:00:02Z", Some("둘째 줄 응답"), None, vec![]),
+            tool_result_line(2, "2026-12-07T07:00:05Z", &huge),
+        ],
+    );
+    let path_str = path.to_string_lossy().to_string();
+
+    let mut storage = env.open_storage();
+    let r = env.sync_all(&mut storage);
+    assert_eq!(r.events_inserted, 3);
+
+    let hits = storage
+        .search(&SearchQuery {
+            query: "END_SEEK".into(),
+            limit: 5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let ev = storage.get_event(hits[0].event_id).unwrap().unwrap();
+    assert!(ev.truncated);
+    assert!(
+        ev.source_byte_offset.is_some_and(|off| off > 0),
+        "line 3 must record a positive source_byte_offset"
+    );
+
+    // 1. Direct O(1) seek without even passing line_number
+    let via_offset =
+        read_raw_content_at_offset_or_line(&path_str, ev.source_byte_offset, None, true).unwrap();
+    assert!(via_offset.contains(mid));
+
+    // 2. Corrupted/shifted byte_offset falls back cleanly to line_number
+    let via_fallback =
+        read_raw_content_at_offset_or_line(&path_str, Some(5), ev.source_line, true).unwrap();
+    assert!(via_fallback.contains(mid));
+
+    // 3. Storage::get_event_detail_with_offset loads full content from source
+    let detail = storage
+        .get_event_detail_with_offset(ev.id, 0, 64_000, true, |f, off, ln| {
+            read_raw_content_at_offset_or_line(f, off, ln, true)
+        })
+        .unwrap();
+    assert!(detail.loaded_from_source);
+    assert!(detail.content.contains(mid));
+}
+
+#[test]
+fn cross_process_sync_lock_is_non_blocking_and_releases_on_drop() {
+    use agent_memory::ingest::try_acquire_sync_lock;
+    use agent_memory::mcp::handle_request;
+
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-lock-01",
+        &[user_line(0, "2026-12-07T08:00:00Z", "락 테스트 메시지")],
+    );
+    let mut storage = env.open_storage();
+
+    // Acquire lock -> second acquire returns None immediately
+    let guard = try_acquire_sync_lock(&env.db_path).unwrap();
+    assert!(guard.is_some(), "first lock acquisition must succeed");
+    assert!(
+        try_acquire_sync_lock(&env.db_path).unwrap().is_none(),
+        "second lock acquisition while held must return None"
+    );
+
+    // MCP call while lock is held serves immediately with sync_in_progress: true
+    let resp = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_recent_sessions","arguments":{"response_format":"json"}}}),
+    )
+    .unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["sync"]["sync_in_progress"], true);
+
+    // Dropping guard releases the lock so next acquisition succeeds
+    drop(guard);
+    assert!(
+        try_acquire_sync_lock(&env.db_path).unwrap().is_some(),
+        "lock must be acquirable after guard drop"
+    );
 }

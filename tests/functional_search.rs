@@ -374,6 +374,39 @@ fn max_per_session_prevents_saturation_and_boosts_conversation_messages() {
         diverse_hits.iter().filter(|h| h.session_id == "sess-noisy").count(),
         2
     );
+
+    // Equal-content comparison: conversation message must score strictly higher than tool_result (1.35x)
+    env.write_session_lines(
+        "sess-boost-cmp",
+        &[
+            tool_result_line(0, "2026-12-07T02:00:00Z", "EQUAL_BOOST_PROBE 동일한 텍스트 길이"),
+            assistant_line(
+                1,
+                "2026-12-07T02:00:00Z",
+                Some("EQUAL_BOOST_PROBE 동일한 텍스트 길이"),
+                None,
+                vec![],
+            ),
+        ],
+    );
+    env.sync_all(&mut storage);
+
+    let boost_hits = storage
+        .search(&SearchQuery {
+            query: "EQUAL_BOOST_PROBE".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(boost_hits.len(), 2);
+    assert_eq!(boost_hits[0].event_type, "message");
+    assert_eq!(boost_hits[1].event_type, "tool_result");
+    assert!(
+        boost_hits[0].score > boost_hits[1].score,
+        "message score {} should strictly exceed tool_result score {}",
+        boost_hits[0].score,
+        boost_hits[1].score
+    );
 }
 
 #[test]
@@ -419,4 +452,280 @@ fn fts5_integrity_check_after_insert_and_delete() {
         .conn()
         .execute("INSERT INTO events_fts(events_fts) VALUES('integrity-check')", [])
         .unwrap();
+}
+
+#[test]
+fn or_fallback_triggers_on_zero_hit_multi_term_query() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-or-01",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "SQLite WAL 모드로 트랜잭션을 처리합니다"),
+            assistant_line(
+                1,
+                "2026-12-07T10:00:05Z",
+                Some("PostgreSQL과 MySQL의 차이점은 없습니다."),
+                None,
+                vec![],
+            ),
+        ],
+    );
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // Strict AND succeeds -> relaxed_or is false
+    let strict = storage
+        .search_with_meta(&SearchQuery {
+            query: "SQLite WAL".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!strict.relaxed_or);
+    assert_eq!(strict.hits.len(), 1);
+
+    // Multi-term AND returns 0 -> OR fallback triggers
+    let relaxed = storage
+        .search_with_meta(&SearchQuery {
+            query: "SQLite 존재하지않는키워드".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(relaxed.relaxed_or);
+    assert_eq!(relaxed.hits.len(), 1);
+    assert!(relaxed.hits[0].score < strict.hits[0].score);
+}
+
+#[test]
+fn negation_excludes_matching_events_and_lone_flag_still_searches() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-neg-01",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "SQLite 로컬 캐시 설계"),
+            user_line(1, "2026-12-07T10:01:00Z", "SQLite 및 PostgreSQL 비교 분석"),
+            tool_result_line(2, "2026-12-07T10:02:00Z", "running rm -rf ./build"),
+        ],
+    );
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    let filtered = storage
+        .search(&SearchQuery {
+            query: "SQLite -PostgreSQL".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert!(filtered[0].snippet.contains("로컬 캐시"));
+
+    let lone_flag = storage
+        .search(&SearchQuery {
+            query: "-rf".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(lone_flag.len(), 1);
+    assert!(lone_flag[0].snippet.contains("rm"));
+}
+
+#[test]
+fn recency_and_boost_project_influence_ranking() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-old-alpha",
+        &[
+            user_line(0, "2026-01-01T10:00:00Z", "RANKING_PROBE 공통 패턴 점검"),
+            assistant_line(
+                1,
+                "2026-01-01T10:01:00Z",
+                Some("alpha 확인"),
+                None,
+                vec![json!({"name": "run_command", "args": {"Cwd": "/work/alpha"}})],
+            ),
+        ],
+    );
+    env.write_session_lines(
+        "sess-new-beta",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "RANKING_PROBE 공통 패턴 점검"),
+            assistant_line(
+                1,
+                "2026-12-07T10:01:00Z",
+                Some("beta 확인"),
+                None,
+                vec![json!({"name": "run_command", "args": {"Cwd": "/work/beta"}})],
+            ),
+        ],
+    );
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // Without boost_project, newer session ranks first due to recency
+    let default_order = storage
+        .search(&SearchQuery {
+            query: "RANKING_PROBE".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(default_order.len(), 2);
+    assert_eq!(default_order[0].session_id, "sess-new-beta");
+
+    // With boost_project="alpha", alpha rises above beta without excluding beta
+    let boosted = storage
+        .search(&SearchQuery {
+            query: "RANKING_PROBE".into(),
+            boost_project: Some("alpha".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(boosted.len(), 2);
+    assert_eq!(boosted[0].session_id, "sess-old-alpha");
+}
+
+#[test]
+fn or_fallback_short_only_and_mixed_3_token_queries() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-or-mix",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "SQLite 락 문제를 해결했습니다"),
+            assistant_line(1, "2026-12-07T10:01:00Z", Some("키 관리도 중요합니다"), None, vec![]),
+        ],
+    );
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // Short-only 3 tokens (!use_fts) -> strict AND is 0 -> OR fallback matches both
+    let short_or = storage
+        .search_with_meta(&SearchQuery {
+            query: "락 키 꽝".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(short_or.relaxed_or);
+    assert_eq!(short_or.hits.len(), 2);
+
+    // Mixed 3 tokens (2 FTS + 1 short) -> strict AND is 0 -> OR fallback triggers
+    let mixed_or = storage
+        .search_with_meta(&SearchQuery {
+            query: "SQLite 락 존재하지않는키워드".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(mixed_or.relaxed_or);
+    assert_eq!(mixed_or.hits.len(), 1);
+}
+
+#[test]
+fn negation_quoted_phrase_korean_short_and_edge_syntax() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-neg-edge",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "SQLite 로컬 캐시 설계"),
+            user_line(1, "2026-12-07T10:01:00Z", "SQLite 비교 분석 보고서"),
+            user_line(2, "2026-12-07T10:02:00Z", "SQLite 락 충돌 이슈"),
+        ],
+    );
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // Quoted phrase negation + 1-char Korean negation together
+    let hits = storage
+        .search(&SearchQuery {
+            query: "SQLite -\"비교 분석\" -락".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.contains("로컬 캐시"));
+
+    // Standalone '-' and unclosed negated quote must never error
+    for tricky in ["-", "-\"unclosed", "SQLite -"] {
+        assert!(storage
+            .search(&SearchQuery {
+                query: tricky.into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .is_ok());
+    }
+}
+
+#[test]
+fn search_edge_boundaries_date_inversion_project_override_and_offset_overflow() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-bound-a",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "BOUNDARY_TOKEN alpha 내용"),
+            assistant_line(
+                1,
+                "2026-12-07T10:01:00Z",
+                Some("ok"),
+                None,
+                vec![json!({"name": "run_command", "args": {"Cwd": "/repo/alpha"}})],
+            ),
+        ],
+    );
+    env.write_session_lines(
+        "sess-bound-b",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "BOUNDARY_TOKEN beta 내용"),
+            assistant_line(
+                1,
+                "2026-12-07T10:01:00Z",
+                Some("ok"),
+                None,
+                vec![json!({"name": "run_command", "args": {"Cwd": "/repo/beta"}})],
+            ),
+        ],
+    );
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // Inverted date range -> 0 hits
+    let inverted = storage
+        .search(&SearchQuery {
+            query: "BOUNDARY_TOKEN".into(),
+            date_from: Some("2026-12-10".into()),
+            date_to: Some("2026-12-01".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(inverted.is_empty());
+
+    // Hard project filter overrides boost_project
+    let hard = storage
+        .search(&SearchQuery {
+            query: "BOUNDARY_TOKEN".into(),
+            project: Some("beta".into()),
+            boost_project: Some("alpha".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hard.len(), 1);
+    assert_eq!(hard[0].session_id, "sess-bound-b");
+
+    // get_event_detail with offset beyond total_chars returns empty slice cleanly
+    let detail = storage
+        .get_event_detail(hard[0].event_id, 99_999, 1000, false, |_, _| None)
+        .unwrap();
+    assert!(detail.content.is_empty());
+    assert_eq!(detail.returned_chars, 0);
+    assert!(!detail.has_more);
 }

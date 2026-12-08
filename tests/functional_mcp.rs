@@ -20,6 +20,9 @@ fn mcp_jsonrpc_protocol_errors_and_notifications() {
     .unwrap();
     assert_eq!(init["result"]["serverInfo"]["name"], "agent-memory");
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("search_memory"));
+    assert!(instructions.contains("get_event_detail"));
 
     // notifications/initialized -> None
     assert!(handle_request(
@@ -111,11 +114,24 @@ fn mcp_four_tool_agent_workflow() {
 
     let mut storage = env.open_storage();
 
-    // 1. list_recent_sessions (also triggers lazy sync!)
+    // 1. list_recent_sessions (default compact + nonce framing, triggers lazy sync!)
+    let list_compact = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_recent_sessions","arguments":{"limit":5}}}),
+    )
+    .unwrap();
+    let list_text = list_compact["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(list_text.contains("[UNTRUSTED HISTORICAL DATA:"));
+    assert!(list_text.contains("<<agent-memory-data "));
+    assert!(list_text.contains("<</agent-memory-data "));
+    assert!(list_text.contains(sid));
+
+    // list_recent_sessions with response_format: "json"
     let list_res = handle_request(
         &mut storage,
         &env.cfg,
-        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_recent_sessions","arguments":{"limit":5}}}),
+        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_recent_sessions","arguments":{"limit":5,"response_format":"json"}}}),
     )
     .unwrap();
     let list_json: Value =
@@ -123,11 +139,30 @@ fn mcp_four_tool_agent_workflow() {
     assert_eq!(list_json["count"], 1);
     assert_eq!(list_json["sessions"][0]["session_id"], sid);
 
-    // 2. search_memory
+    // 2. search_memory (compact default: ~Nt token hint + fresh nonce)
+    let search_compact = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"search_memory","arguments":{"query":"END_MARKER_99","event_type":"tool_result"}}}),
+    )
+    .unwrap();
+    let search_text = search_compact["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(search_text.contains("<<agent-memory-data "));
+    assert!(search_text.contains("t | score="));
+    assert!(search_text.contains("END_MARKER_99"));
+    assert_ne!(
+        extract_nonce(list_text),
+        extract_nonce(search_text),
+        "each compact response must use a fresh nonce"
+    );
+
+    // search_memory (json)
     let search_res = handle_request(
         &mut storage,
         &env.cfg,
-        &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"search_memory","arguments":{"query":"END_MARKER_99","event_type":"tool_result"}}}),
+        &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"search_memory","arguments":{"query":"END_MARKER_99","event_type":"tool_result","response_format":"json"}}}),
     )
     .unwrap();
     let search_json: Value =
@@ -135,28 +170,72 @@ fn mcp_four_tool_agent_workflow() {
     assert_eq!(search_json["count"], 1);
     let event_id = search_json["hits"][0]["event_id"].as_i64().unwrap();
 
-    // 3. get_session_context
+    // 3a. get_session_context (default compact + nonce framing)
+    let ctx_compact = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":120,"method":"tools/call","params":{"name":"get_session_context","arguments":{"event_id":event_id,"before":1,"after":1}}}),
+    )
+    .unwrap();
+    let ctx_text = ctx_compact["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ctx_text.contains("<<agent-memory-data "));
+    assert!(ctx_text.contains(&format!("anchor=#{}", event_id)));
+    assert!(ctx_text.contains(&format!(">>> [#{}]", event_id)));
+
+    // 3b. get_session_context (json)
     let ctx_res = handle_request(
         &mut storage,
         &env.cfg,
-        &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_session_context","arguments":{"event_id":event_id,"before":1,"after":1}}}),
+        &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_session_context","arguments":{"event_id":event_id,"before":1,"after":1,"response_format":"json"}}}),
     )
     .unwrap();
     let ctx_json: Value =
         serde_json::from_str(ctx_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(ctx_json["events"].as_array().unwrap().len(), 3);
 
-    // 4. get_event_detail with full=true
+    // 4a. get_event_detail single with full=true (default compact)
+    let detail_compact = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"get_event_detail","arguments":{"event_id":event_id,"full":true,"limit":64000}}}),
+    )
+    .unwrap();
+    let detail_text = detail_compact["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(detail_text.contains("[source]"));
+    assert!(detail_text.contains(mid));
+
+    // 4b. get_event_detail single with full=true (json)
     let detail_res = handle_request(
         &mut storage,
         &env.cfg,
-        &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"get_event_detail","arguments":{"event_id":event_id,"full":true,"limit":64000}}}),
+        &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"get_event_detail","arguments":{"event_id":event_id,"full":true,"limit":64000,"response_format":"json"}}}),
     )
     .unwrap();
     let detail_json: Value =
         serde_json::from_str(detail_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(detail_json["loaded_from_source"], true);
     assert!(detail_json["content"].as_str().unwrap().contains(mid));
+
+    // 4c. get_event_detail batch event_ids (compact, includes missing id)
+    let batch_res = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"get_event_detail","arguments":{"event_ids":[1, event_id, 999999],"full":true,"limit":64000}}}),
+    )
+    .unwrap();
+    let batch_text = batch_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(batch_text.contains("[#1]"));
+    assert!(batch_text.contains(mid));
+    assert!(batch_text.contains("[#999999] not found"));
+}
+
+fn extract_nonce(framed: &str) -> &str {
+    let prefix = "<<agent-memory-data ";
+    let start = framed.find(prefix).unwrap() + prefix.len();
+    let end = framed[start..].find(">>").unwrap() + start;
+    &framed[start..end]
 }
 
 #[test]
@@ -169,6 +248,7 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
 
     let bin = env!("CARGO_BIN_EXE_agent-memory");
     let mut child = Command::new(bin)
+        .env("AGENT_MEMORY_SYNC_BUDGET_MS", "5000")
         .arg("--db")
         .arg(&env.db_path)
         .arg("--antigravity-home")
@@ -217,4 +297,168 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
     assert_eq!(lines[3]["result"]["isError"], false);
     let text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("서브프로세스 MCP"));
+}
+
+#[test]
+fn mcp_boundary_and_negative_validation() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-neg-mcp",
+        &[user_line(0, "2026-12-07T09:00:00Z", "경계값 검증용 메시지")],
+    );
+    let mut storage = env.open_storage();
+
+    // Invalid response_format -> isError: true
+    let bad_fmt = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_memory","arguments":{"query":"경계값","response_format":"xml"}}}),
+    )
+    .unwrap();
+    assert_eq!(bad_fmt["result"]["isError"], true);
+
+    // get_event_detail with neither event_id nor event_ids -> isError: true
+    let missing_ids = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_event_detail","arguments":{}}}),
+    )
+    .unwrap();
+    assert_eq!(missing_ids["result"]["isError"], true);
+
+    // get_event_detail with empty event_ids -> isError: true
+    let empty_ids = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_event_detail","arguments":{"event_ids":[]}}}),
+    )
+    .unwrap();
+    assert_eq!(empty_ids["result"]["isError"], true);
+
+    // get_event_detail with non-integer event_ids -> isError: true
+    let bad_type_ids = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_event_detail","arguments":{"event_ids":["abc"]}}}),
+    )
+    .unwrap();
+    assert_eq!(bad_type_ids["result"]["isError"], true);
+
+    // get_event_detail single non-existent id -> isError: true
+    let missing_single = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_event_detail","arguments":{"event_id":999999}}}),
+    )
+    .unwrap();
+    assert_eq!(missing_single["result"]["isError"], true);
+
+    // get_session_context non-existent id -> isError: true
+    let missing_ctx = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_session_context","arguments":{"event_id":999999}}}),
+    )
+    .unwrap();
+    assert_eq!(missing_ctx["result"]["isError"], true);
+}
+
+#[test]
+fn mcp_batch_detail_fair_budget_dedup_and_20_cap() {
+    let env = FixtureEnv::new();
+    let lines: Vec<String> = (0..25)
+        .map(|i| {
+            assistant_line(
+                i,
+                &format!("2026-12-07T09:{:02}:00Z", i),
+                Some(&format!("BATCH_ITEM_{} {}", i, "본문데이터".repeat(300))),
+                None,
+                vec![],
+            )
+        })
+        .collect();
+    env.write_session_lines("sess-batch-25", &lines);
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // Pass duplicates + 25 distinct IDs with a tight 2000-char total budget
+    let mut req_ids: Vec<i64> = vec![1, 1, 2, 2];
+    req_ids.extend(1..=25);
+    let res = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc":"2.0",
+            "id":20,
+            "method":"tools/call",
+            "params":{
+                "name":"get_event_detail",
+                "arguments":{"event_id": 1, "event_ids": req_ids, "limit": 2000, "response_format":"json"}
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(res["result"]["isError"], false);
+    let payload: Value =
+        serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["count"], 20, "batch must dedup and cap at 20 items");
+
+    let items = payload["items"].as_array().unwrap();
+    for item in items {
+        assert_eq!(item["found"], true);
+        let returned = item["detail"]["returned_chars"].as_u64().unwrap();
+        assert_eq!(returned, 500, "tight budget must clamp per-item limit to 500");
+        assert_eq!(item["detail"]["has_more"], true);
+    }
+}
+
+#[test]
+fn mcp_sync_coordinator_timeout_wakeup_and_cooldown() {
+    use agent_memory::mcp::handle_request_with_coordinator;
+    use agent_memory::mcp::tools::SyncCoordinator;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let mut env = FixtureEnv::new();
+    env.cfg.lazy_sync_budget_ms = 50;
+    env.write_session_lines(
+        "sess-coord",
+        &[user_line(0, "2026-12-07T09:00:00Z", "코디네이터 테스트")],
+    );
+
+    let mut storage = env.open_storage();
+    let coord = Arc::new(SyncCoordinator::new(true));
+    let bg_coord = Arc::clone(&coord);
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        bg_coord.mark_finished();
+    });
+
+    // While background sync is still running past 30ms budget -> sync_in_progress: true
+    let in_prog = handle_request_with_coordinator(
+        &mut storage,
+        &env.cfg,
+        &coord,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_recent_sessions","arguments":{"response_format":"json"}}}),
+    )
+    .unwrap();
+    let p1: Value =
+        serde_json::from_str(in_prog["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p1["sync"]["sync_in_progress"], true);
+
+    handle.join().unwrap();
+
+    // Immediately after mark_finished -> within 5s cooldown -> synced_recently: true
+    let cooled = handle_request_with_coordinator(
+        &mut storage,
+        &env.cfg,
+        &coord,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_recent_sessions","arguments":{"response_format":"json"}}}),
+    )
+    .unwrap();
+    let p2: Value =
+        serde_json::from_str(cooled["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p2["sync"]["synced_recently"], true);
 }
