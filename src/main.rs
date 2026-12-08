@@ -1,10 +1,10 @@
 use agent_memory::config::Config;
 use agent_memory::domain::{EventType, Role, SearchQuery, SessionKind, SortOrder};
 use agent_memory::ingest;
-use agent_memory::ingest::antigravity::read_raw_content_at_line;
+use agent_memory::ingest::antigravity::read_raw_content_at_offset_or_line;
 use agent_memory::mcp;
 use agent_memory::storage::Storage;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -169,6 +169,12 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Mcp => mcp::run_stdio_server(cfg),
         Commands::Sync { budget_ms, force } => {
+            let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? else {
+                return Err(anyhow!(
+                    "another agent-memory sync process is already running for {}",
+                    cfg.db_path.display()
+                ));
+            };
             let mut storage = Storage::open(&cfg.db_path)?;
             if force {
                 storage.clear_synced_data()?;
@@ -218,13 +224,15 @@ fn main() -> Result<()> {
         } => {
             let mut storage = Storage::open(&cfg.db_path)?;
             if !no_sync {
-                let adapters = ingest::default_adapters(&cfg);
-                let _ = ingest::sync_all(
-                    &mut storage,
-                    &adapters,
-                    &cfg,
-                    Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
-                )?;
+                if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
+                    let adapters = ingest::default_adapters(&cfg);
+                    let _ = ingest::sync_all(
+                        &mut storage,
+                        &adapters,
+                        &cfg,
+                        Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
+                    )?;
+                }
             }
 
             let parsed_role = role
@@ -240,6 +248,7 @@ fn main() -> Result<()> {
                 query,
                 source_agent: agent,
                 project,
+                boost_project: None,
                 session_id: session,
                 role: parsed_role,
                 event_type: parsed_event_type,
@@ -333,9 +342,15 @@ fn main() -> Result<()> {
         } => {
             let storage = Storage::open(&cfg.db_path)?;
             let redact = cfg.redact_secrets;
-            let detail = storage.get_event_detail(event_id, offset, limit, full, |file, line| {
-                read_raw_content_at_line(file, line, redact)
-            })?;
+            let detail = storage.get_event_detail_with_offset(
+                event_id,
+                offset,
+                limit,
+                full,
+                |file, byte_offset, line| {
+                    read_raw_content_at_offset_or_line(file, byte_offset, line, redact)
+                },
+            )?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             } else {
@@ -369,13 +384,15 @@ fn main() -> Result<()> {
         } => {
             let mut storage = Storage::open(&cfg.db_path)?;
             if !no_sync {
-                let adapters = ingest::default_adapters(&cfg);
-                let _ = ingest::sync_all(
-                    &mut storage,
-                    &adapters,
-                    &cfg,
-                    Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
-                )?;
+                if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
+                    let adapters = ingest::default_adapters(&cfg);
+                    let _ = ingest::sync_all(
+                        &mut storage,
+                        &adapters,
+                        &cfg,
+                        Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
+                    )?;
+                }
             }
 
             let sessions = storage.list_recent_sessions(
@@ -473,10 +490,6 @@ fn main() -> Result<()> {
     }
 }
 
-fn short_id(id: &str) -> &str {
-    if id.len() > 8 {
-        &id[..8]
-    } else {
-        id
-    }
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
 }

@@ -1,10 +1,15 @@
 use crate::config::Config;
 use crate::domain::{EventType, Role, SearchQuery, SortOrder};
 use crate::ingest;
-use crate::ingest::antigravity::read_raw_content_at_line;
+use crate::ingest::antigravity::read_raw_content_at_offset_or_line;
+use crate::mcp::format::{
+    format_context_compact, format_detail_compact, format_details_batch_compact,
+    format_search_compact, format_sessions_compact, frame_untrusted, BatchDetailItem,
+};
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,13 +80,13 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "search_memory",
-            "description": "Search past local agent conversations and raw event logs using SQLite FTS5 (native Korean trigram + short-token fallback). Returns concise snippets and metadata; follow up with get_session_context or get_event_detail to read full context.",
+            "description": "Step 1: Search past local agent conversations and raw event logs using SQLite FTS5 (native Korean trigram + short-token fallback). Supports quoted phrases, -term negation, and automatic OR fallback when multi-term AND returns 0 hits. Returns a compact index with event IDs and ~Nt token estimates; follow up with get_session_context or get_event_detail.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Keywords or quoted phrases to search (supports Korean, English, error messages, code identifiers)."
+                        "description": "Keywords, quoted phrases, or -excluded terms (supports Korean, English, error messages, code identifiers)."
                     },
                     "source_agent": {
                         "type": "string",
@@ -89,7 +94,11 @@ pub fn tool_definitions() -> Value {
                     },
                     "project": {
                         "type": "string",
-                        "description": "Optional substring filter on project_path."
+                        "description": "Optional hard substring filter on project_path."
+                    },
+                    "boost_project": {
+                        "type": "string",
+                        "description": "Optional soft 1.5x relevance boost for matching project_path without filtering out other projects."
                     },
                     "session_id": {
                         "type": "string",
@@ -128,13 +137,19 @@ pub fn tool_definitions() -> Value {
                     "sort": {
                         "type": "string",
                         "enum": ["relevance", "recent"],
-                        "description": "Sort by BM25 relevance (default) or most recent timestamp."
+                        "description": "Sort by composite relevance (default) or most recent timestamp."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 50,
                         "default": 10
+                    },
+                    "response_format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact",
+                        "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
                     }
                 },
                 "required": ["query"]
@@ -142,7 +157,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_session_context",
-            "description": "Retrieve the surrounding conversation flow (before and after events) around a specific event_id found via search_memory.",
+            "description": "Step 2: Retrieve the surrounding conversation flow (before and after events) around a specific event_id found via search_memory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -170,6 +185,12 @@ pub fn tool_definitions() -> Value {
                         "maximum": 32000,
                         "default": 8000,
                         "description": "Total character budget across returned events."
+                    },
+                    "response_format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact",
+                        "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
                     }
                 },
                 "required": ["event_id"]
@@ -177,34 +198,46 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_event_detail",
-            "description": "Read a single event's full content with character pagination. Set full=true to read an untruncated tool_result directly from the original local transcript file when available.",
+            "description": "Step 3: Read full content for one event_id (with pagination) or a batch of event_ids (with fair per-record budgeting). Set full=true to read untruncated tool_result text from the original local transcript file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "event_id": {
                         "type": "integer",
-                        "description": "The event_id to inspect."
+                        "description": "Single event_id to inspect (use event_ids for batch fetching)."
+                    },
+                    "event_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "Batch of event_ids to inspect in one call with fair per-record character budgeting."
                     },
                     "offset": {
                         "type": "integer",
                         "minimum": 0,
                         "default": 0,
-                        "description": "Character offset for pagination."
+                        "description": "Character offset for single-event pagination."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 100,
                         "maximum": 64000,
                         "default": 8000,
-                        "description": "Maximum characters to return."
+                        "description": "Maximum characters to return (total budget when using event_ids, default 16000 for batch)."
                     },
                     "full": {
                         "type": "boolean",
                         "default": false,
                         "description": "If true and the event was truncated in DB, attempt to load full original text from source_file:source_line."
+                    },
+                    "response_format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact",
+                        "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
                     }
-                },
-                "required": ["event_id"]
+                }
             }
         },
         {
@@ -231,11 +264,34 @@ pub fn tool_definitions() -> Value {
                         "minimum": 1,
                         "maximum": 50,
                         "default": 10
+                    },
+                    "response_format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact",
+                        "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
                     }
                 }
             }
         }
     ])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseFormat {
+    Compact,
+    Json,
+}
+
+fn parse_response_format(args: &Value) -> Result<ResponseFormat> {
+    match args.get("response_format").and_then(Value::as_str) {
+        None | Some("compact") => Ok(ResponseFormat::Compact),
+        Some("json") => Ok(ResponseFormat::Json),
+        Some(other) => Err(anyhow!(
+            "invalid response_format '{}'; expected 'compact' or 'json'",
+            other
+        )),
+    }
 }
 
 pub fn call_tool(
@@ -255,6 +311,34 @@ pub fn call_tool_with_coordinator(
     name: &str,
     args: &Value,
 ) -> Result<Value> {
+    let (_, value) = execute_tool(storage, cfg, coordinator, name, args, false)?;
+    Ok(value)
+}
+
+pub fn call_tool_formatted_with_coordinator(
+    storage: &mut Storage,
+    cfg: &Config,
+    coordinator: &SyncCoordinator,
+    name: &str,
+    args: &Value,
+) -> Result<String> {
+    let format = parse_response_format(args)?;
+    let (compact_text, json_value) =
+        execute_tool(storage, cfg, coordinator, name, args, format == ResponseFormat::Compact)?;
+    match format {
+        ResponseFormat::Compact => Ok(frame_untrusted(&compact_text)),
+        ResponseFormat::Json => Ok(serde_json::to_string(&json_value)?),
+    }
+}
+
+fn execute_tool(
+    storage: &mut Storage,
+    cfg: &Config,
+    coordinator: &SyncCoordinator,
+    name: &str,
+    args: &Value,
+    render_compact: bool,
+) -> Result<(String, Value)> {
     let budget = Duration::from_millis(cfg.lazy_sync_budget_ms);
     let sync_status = if coordinator.wait_if_running(budget) {
         json!({
@@ -267,13 +351,21 @@ pub fn call_tool_with_coordinator(
             "budget_reached": false
         })
     } else {
-        let adapters = ingest::default_adapters(cfg);
-        let report = ingest::sync_all(storage, &adapters, cfg, Some(budget))?;
-        coordinator.record_sync_now();
-        sync_meta(&report)
+        match ingest::try_acquire_sync_lock(&cfg.db_path)? {
+            Some(_lock) => {
+                let adapters = ingest::default_adapters(cfg);
+                let report = ingest::sync_all(storage, &adapters, cfg, Some(budget))?;
+                coordinator.record_sync_now();
+                sync_meta(&report)
+            }
+            None => json!({
+                "sync_in_progress": true,
+                "note": "Another agent-memory process is currently syncing; serving newest committed records from SQLite WAL."
+            }),
+        }
     };
 
-    let payload = match name {
+    match name {
         "search_memory" => {
             let query_str = args
                 .get("query")
@@ -296,6 +388,7 @@ pub fn call_tool_with_coordinator(
                 query: query_str.to_string(),
                 source_agent: opt_str(args, "source_agent"),
                 project: opt_str(args, "project"),
+                boost_project: opt_str(args, "boost_project"),
                 session_id: opt_str(args, "session_id"),
                 role,
                 event_type,
@@ -318,12 +411,19 @@ pub fn call_tool_with_coordinator(
                     .unwrap_or(10),
             };
 
-            let hits = storage.search(&q)?;
-            json!({
-                "hits": hits,
-                "count": hits.len(),
-                "sync": sync_status,
-            })
+            let res = storage.search_with_meta(&q)?;
+            if render_compact {
+                let text = format_search_compact(&res.hits, res.relaxed_or, &sync_status);
+                Ok((text, Value::Null))
+            } else {
+                let payload = json!({
+                    "hits": res.hits,
+                    "count": res.hits.len(),
+                    "relaxed_or": res.relaxed_or,
+                    "sync": sync_status,
+                });
+                Ok((String::new(), payload))
+            }
         }
         "get_session_context" => {
             let event_id = args
@@ -344,31 +444,90 @@ pub fn call_tool_with_coordinator(
                 .unwrap_or(8000) as usize;
 
             let ctx = storage.get_session_context(event_id, before, after, max_chars)?;
-            serde_json::to_value(ctx)?
+            if render_compact {
+                Ok((format_context_compact(&ctx), Value::Null))
+            } else {
+                Ok((String::new(), serde_json::to_value(ctx)?))
+            }
         }
         "get_event_detail" => {
-            let event_id = args
-                .get("event_id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| anyhow!("missing required integer argument 'event_id'"))?;
-            let offset = args
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(8000) as usize;
+            let ids = collect_event_ids(args)?;
             let full = args
                 .get("full")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-
             let redact = cfg.redact_secrets;
-            let detail = storage.get_event_detail(event_id, offset, limit, full, |file, line| {
-                read_raw_content_at_line(file, line, redact)
-            })?;
-            serde_json::to_value(detail)?
+
+            if ids.len() == 1 {
+                let offset = args
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000) as usize;
+                let detail = storage.get_event_detail_with_offset(
+                    ids[0],
+                    offset,
+                    limit,
+                    full,
+                    |file, byte_offset, line| {
+                        read_raw_content_at_offset_or_line(file, byte_offset, line, redact)
+                    },
+                )?;
+                if render_compact {
+                    Ok((format_detail_compact(&detail), Value::Null))
+                } else {
+                    Ok((String::new(), serde_json::to_value(detail)?))
+                }
+            } else {
+                let total_budget = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(16_000)
+                    .clamp(1000, 64_000) as usize;
+                let per_item_limit = (total_budget / ids.len()).max(500);
+
+                let mut items = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if storage.get_event(id)?.is_none() {
+                        items.push(BatchDetailItem::NotFound(id));
+                    } else {
+                        let detail = storage.get_event_detail_with_offset(
+                            id,
+                            0,
+                            per_item_limit,
+                            full,
+                            |file, byte_offset, line| {
+                                read_raw_content_at_offset_or_line(file, byte_offset, line, redact)
+                            },
+                        )?;
+                        items.push(BatchDetailItem::Found(Box::new(detail)));
+                    }
+                }
+
+                if render_compact {
+                    Ok((format_details_batch_compact(&items), Value::Null))
+                } else {
+                    let json_items: Vec<Value> = items
+                        .into_iter()
+                        .map(|item| match item {
+                            BatchDetailItem::Found(detail) => {
+                                json!({"found": true, "detail": detail})
+                            }
+                            BatchDetailItem::NotFound(id) => {
+                                json!({"event_id": id, "found": false, "error": "not found"})
+                            }
+                        })
+                        .collect();
+                    let count = json_items.len();
+                    Ok((
+                        String::new(),
+                        json!({"items": json_items, "count": count}),
+                    ))
+                }
+            }
         }
         "list_recent_sessions" => {
             let project = opt_str(args, "project");
@@ -388,16 +547,62 @@ pub fn call_tool_with_coordinator(
                 include_subagents,
                 limit,
             )?;
-            json!({
-                "sessions": sessions,
-                "count": sessions.len(),
-                "sync": sync_status,
-            })
+            if render_compact {
+                Ok((format_sessions_compact(&sessions, &sync_status), Value::Null))
+            } else {
+                let payload = json!({
+                    "sessions": sessions,
+                    "count": sessions.len(),
+                    "sync": sync_status,
+                });
+                Ok((String::new(), payload))
+            }
         }
-        other => return Err(anyhow!("unknown tool '{}'", other)),
-    };
+        other => Err(anyhow!("unknown tool '{}'", other)),
+    }
+}
 
-    Ok(payload)
+fn collect_event_ids(args: &Value) -> Result<Vec<i64>> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(id_val) = args.get("event_id") {
+        if !id_val.is_null() {
+            let id = id_val
+                .as_i64()
+                .ok_or_else(|| anyhow!("invalid integer argument 'event_id'"))?;
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+
+    if let Some(arr_val) = args.get("event_ids") {
+        if !arr_val.is_null() {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| anyhow!("invalid array argument 'event_ids'"))?;
+            for item in arr {
+                let id = item
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("event_ids elements must be integers"))?;
+                if seen.insert(id) {
+                    ids.push(id);
+                    if ids.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if ids.is_empty() {
+        return Err(anyhow!(
+            "missing required integer argument 'event_id' or non-empty 'event_ids'"
+        ));
+    }
+
+    Ok(ids)
 }
 
 fn opt_str(args: &Value, key: &str) -> Option<String> {
