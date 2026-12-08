@@ -102,3 +102,7 @@ cargo test --test '*'
 # Full suite
 cargo test
 ```
+
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md).

@@ -1,0 +1,45 @@
+# Roadmap
+
+Position: **local-first, lossless, zero-setup memory ledger shared across multiple AI coding agents** (Antigravity, Codex, Grok, Claude Code, Gemini CLI, ...).
+
+Principles
+1. Raw logs are the source of truth; summaries/embeddings/facts are derived and rebuildable.
+2. No server, no API key, single binary by default; heavy features are opt-in (feature flags).
+3. Every derived item points back to an original `event_id`.
+
+## v0.2: Usage metrics and adoption
+- `usage_log` table: tool/CLI call, query, result count, latency, caller agent, timestamp (no result bodies).
+- `agent-memory usage [--since 7d]`: calls per tool/agent, zero-result rate, repeated-query rate, and "follow-up rate" (search followed by context/detail = result was used).
+- Metrics are local only and can be disabled (`usage_metrics = false`).
+- `docs/agent-rules.md`: copy-paste rule snippets (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`) telling agents to call `search_memory` first.
+- Grow `tests/eval_search.rs` with real queries; track hit@k per release.
+
+## v0.3: Multi-agent ingest
+- Extract a `Source` trait (discover files, parse incrementally, normalize to `Event`); Antigravity becomes one implementation.
+- Add `agent` (source) column and `--agent` filter on search/sessions/MCP tools; cross-agent search stays the default.
+- Parsers, in order of how stable/documented the log format is:
+  1. Codex CLI (`~/.codex/sessions/**/*.jsonl`)
+  2. Claude Code (`~/.claude/projects/**/*.jsonl`)
+  3. Gemini CLI
+  4. Grok (format must be confirmed from real logs first)
+- Parser rule: each new parser ships with anonymized fixture logs and a functional test. Unknown record types are skipped and counted, never fatal.
+- Project identity across agents: normalize `cwd`/repo root so the same project links up across tools.
+- `agent-memory sources` to list detected agents and their sync state.
+
+## v0.4: Semantic search (opt-in)
+- Cargo feature `semantic`: local multilingual embeddings + `sqlite-vec`, merged with FTS5 via RRF.
+- `reindex --embeddings` rebuilds from raw events. Default binary stays dependency-free.
+- Decide with v0.2 data: ship only if the zero-result rate shows keyword search is the bottleneck.
+
+## v0.5: Curated memory layer
+- `remember` / `recall` MCP tools; tables for decisions, preferences, session summaries, each with `source_event_ids`.
+- Supersede/deprecate semantics (latest wins, history kept).
+- Summaries are written by the calling agent; the tool stays LLM-free.
+
+## v0.6+: Hardening
+- Better secret detection (gitleaks-grade rules), retroactive re-scan command.
+- Retention policy (per project/agent), auto-prune derived data.
+- Optional DB encryption (SQLCipher) and explicit export/import for moving between machines.
+
+## Non-goals
+Cloud sync service, replacing raw logs with summaries, becoming a general agent framework.
