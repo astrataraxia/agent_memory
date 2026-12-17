@@ -888,8 +888,9 @@ fn build_excerpt(content: &str, terms: &[String], max_chars: usize) -> String {
 
         if let Some(pos) = match_char_idx {
             let half = max_chars / 2;
-            let start = pos.saturating_sub(half);
-            let end = (start + max_chars).min(chars.len());
+            let clamped_pos = pos.min(chars.len());
+            let start = clamped_pos.saturating_sub(half);
+            let end = start.saturating_add(max_chars).min(chars.len());
             let prefix = if start > 0 { "…" } else { "" };
             let suffix = if end < chars.len() { "…" } else { "" };
             let body: String = chars[start..end].iter().collect();

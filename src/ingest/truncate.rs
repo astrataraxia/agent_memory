@@ -145,3 +145,64 @@ mod tests {
         assert!(cleaned.ends_with(" end"));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `floor_char_boundary` and `ceil_char_boundary` never panic and
+    /// always return ordered valid UTF-8 boundaries for EVERY valid UTF-8 byte sequence
+    /// up to 8 bytes and EVERY possible `usize` index (including 0 and `usize::MAX`).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_char_boundaries_utf8_safe() {
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let slice = &bytes[..len];
+        if let Ok(s) = std::str::from_utf8(slice) {
+            let idx: usize = kani::any();
+            let floor = floor_char_boundary(s, idx);
+            let ceil = ceil_char_boundary(s, idx);
+
+            assert!(s.is_char_boundary(floor));
+            assert!(s.is_char_boundary(ceil));
+            assert!(floor <= ceil);
+            assert!(ceil <= s.len());
+            let clamped = if idx > s.len() { s.len() } else { idx };
+            assert!(floor <= clamped);
+            assert!(ceil >= clamped);
+        }
+    }
+
+    /// Proves that the head/tail split arithmetic in `truncate_head_tail` never overflows,
+    /// never panics, and guarantees valid non-overlapping UTF-8 slice boundaries for any
+    /// valid UTF-8 string up to 8 bytes and any `max_bytes: usize`.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_truncate_head_tail_boundaries_never_panic() {
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let slice = &bytes[..len];
+        if let Ok(s) = std::str::from_utf8(slice) {
+            let max_bytes: usize = kani::any();
+            if max_bytes == 0 || s.len() <= max_bytes {
+                return;
+            }
+            let head_budget = max_bytes / 2;
+            let tail_budget = max_bytes.saturating_sub(head_budget);
+            let head_end = floor_char_boundary(s, head_budget);
+            let tail_start = ceil_char_boundary(s, s.len().saturating_sub(tail_budget));
+
+            assert!(s.is_char_boundary(head_end));
+            assert!(s.is_char_boundary(tail_start));
+            if head_end < tail_start {
+                let head = &s[..head_end];
+                let tail = &s[tail_start..];
+                let omitted = tail_start.saturating_sub(head_end);
+                assert!(head.len() + omitted + tail.len() == s.len());
+            }
+        }
+    }
+}

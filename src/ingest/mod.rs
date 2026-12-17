@@ -128,6 +128,7 @@ pub fn sync_all(
             if cur.file_mtime_ms >= 0
                 && cur.file_mtime_ms == file.file_mtime_ms
                 && cur.file_size == file.file_size
+                && cur.byte_offset == file.file_size
             {
                 continue;
             }

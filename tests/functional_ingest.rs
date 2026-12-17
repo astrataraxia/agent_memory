@@ -817,3 +817,54 @@ fn cross_process_sync_lock_is_non_blocking_and_releases_on_drop() {
         "lock must be acquirable after guard drop"
     );
 }
+
+#[test]
+fn partial_midfile_cursor_with_settled_mtime_is_not_skipped() {
+    use agent_memory::storage::writer::CursorRecord;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let env = FixtureEnv::new();
+    let sid = "sess-midfile-resume";
+    let line1 = user_line(0, "2026-12-07T09:00:00Z", "첫 번째 이벤트");
+    let line2 = user_line(1, "2026-12-07T09:00:05Z", "두 번째 미수집 이벤트");
+    let path = env.write_session_lines(sid, &[line1.clone(), line2]);
+
+    let meta = fs::metadata(&path).unwrap();
+    let file_size = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as i64;
+
+    // Simulate a mid-file batch commit (e.g. stopped_by_budget or crash after batch 1)
+    // where byte_offset < file_size while file_size and settled file_mtime_ms match disk.
+    let mut storage = env.open_storage();
+    let mid_offset = (line1.len() + 1) as u64;
+    let partial_cursor = CursorRecord {
+        file_path: path.to_string_lossy().to_string(),
+        source_agent: "antigravity".into(),
+        session_id: Some(sid.into()),
+        byte_offset: mid_offset,
+        line_number: 1,
+        file_mtime_ms: mtime_ms,
+        file_size,
+        head_sha: None,
+        tail_sha: None,
+    };
+    storage
+        .write_batch(None, &[], Some(&partial_cursor))
+        .unwrap();
+
+    // Next sync_all MUST NOT fast-path skip this file; it must resume and ingest line 2.
+    let report = env.sync_all(&mut storage);
+    assert_eq!(report.files_synced, 1);
+    assert_eq!(report.events_inserted, 1);
+
+    let updated_cursor = storage
+        .get_cursor(&path.to_string_lossy())
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_cursor.byte_offset, file_size);
+}

@@ -59,23 +59,50 @@ pub fn sanitize_single_line(text: &str) -> String {
 /// - uppercases Windows drive letter (`c:/...` -> `C:/...`)
 /// - strips trailing `/` unless exact `"/"` or `"X:/"`
 pub fn normalize_cross_os_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'')).trim();
-    if trimmed.is_empty() {
+    let mut current = raw.replace('\\', "/");
+    loop {
+        let trimmed = current.trim();
+        let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        {
+            trimmed[1..trimmed.len() - 1].trim()
+        } else {
+            trimmed
+        };
+
+        let mut s = unquoted.to_string();
+        while s.ends_with('/') {
+            let is_root_slash = s == "/";
+            let is_drive_root = s.len() == 3
+                && s.as_bytes()[0].is_ascii_alphabetic()
+                && &s.as_bytes()[1..] == b":/";
+            if is_root_slash || is_drive_root {
+                break;
+            }
+            s.pop();
+        }
+
+        if s == current {
+            break;
+        }
+        current = s;
+    }
+
+    if current.is_empty() {
         return String::new();
     }
 
-    let replaced = trimmed.replace('\\', "/");
-    let is_unc = replaced.starts_with("//");
+    let is_unc = current.starts_with("//");
 
-    let mut collapsed = String::with_capacity(replaced.len());
+    let mut collapsed = String::with_capacity(current.len());
     if is_unc {
         collapsed.push_str("//");
     }
 
     let rest = if is_unc {
-        replaced.trim_start_matches('/')
+        current.trim_start_matches('/')
     } else {
-        replaced.as_str()
+        current.as_str()
     };
 
     let mut prev_slash = false;
