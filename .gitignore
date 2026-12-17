@@ -4,3 +4,5 @@
 *.db-shm
 .DS_Store
 Thumbs.db
+notebooks/real_labels*.jsonl
+.quarkify/

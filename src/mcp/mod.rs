@@ -20,33 +20,36 @@ pub fn run_stdio_server(cfg: Config) -> Result<()> {
     let bg_cfg = cfg.clone();
     let bg_coord = Arc::clone(&coordinator);
     thread::spawn(move || {
-        match ingest::try_acquire_sync_lock(&bg_cfg.db_path) {
-            Ok(Some(_lock)) => match Storage::open(&bg_cfg.db_path) {
-                Ok(mut bg_storage) => {
-                    let adapters = ingest::default_adapters(&bg_cfg);
-                    match ingest::sync_all(&mut bg_storage, &adapters, &bg_cfg, None) {
-                        Ok(report) => {
-                            if report.events_inserted >= 200 || report.files_synced >= 5 {
-                                let _ = bg_storage.optimize_fts(false);
+        {
+            match ingest::try_acquire_sync_lock(&bg_cfg.db_path) {
+                Ok(Some(_lock)) => match Storage::open(&bg_cfg.db_path) {
+                    Ok(mut bg_storage) => {
+                        let adapters = ingest::default_adapters(&bg_cfg);
+                        match ingest::sync_all(&mut bg_storage, &adapters, &bg_cfg, None) {
+                            Ok(report) => {
+                                if report.events_inserted >= 200 || report.files_synced >= 5 {
+                                    let _ = bg_storage.optimize_fts(false);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("[agent-memory] background catch-up sync error: {}", err);
                             }
                         }
-                        Err(err) => {
-                            eprintln!("[agent-memory] background catch-up sync error: {}", err);
-                        }
                     }
+                    Err(err) => {
+                        eprintln!("[agent-memory] background storage open error: {}", err);
+                    }
+                },
+                Ok(None) => {
+                    // Another process already holds the sync lock; skip redundant background catch-up.
                 }
                 Err(err) => {
-                    eprintln!("[agent-memory] background storage open error: {}", err);
+                    eprintln!("[agent-memory] background sync lock error: {}", err);
                 }
-            },
-            Ok(None) => {
-                // Another process already holds the sync lock; skip redundant background catch-up.
-            }
-            Err(err) => {
-                eprintln!("[agent-memory] background sync lock error: {}", err);
             }
         }
         bg_coord.mark_finished();
+        bg_coord.spawn_background_curation(&bg_cfg);
     });
 
     let stdin = io::stdin();

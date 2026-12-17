@@ -319,6 +319,9 @@ mod tests {
             content_size: 400,
             truncated: true,
             score: 1.25,
+            raw_bm25: None,
+            age_days: None,
+            project_matched: false,
         };
 
         let partial = format_search_compact(

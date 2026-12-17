@@ -104,6 +104,69 @@ impl FromStr for EventType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurationKind {
+    Decision,
+    Preference,
+    Resolution,
+    Noise,
+}
+
+impl CurationKind {
+    pub const ALL: [Self; 4] = [
+        Self::Decision,
+        Self::Preference,
+        Self::Resolution,
+        Self::Noise,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Preference => "preference",
+            Self::Resolution => "resolution",
+            Self::Noise => "noise",
+        }
+    }
+
+    pub fn is_worth_saving(self) -> bool {
+        !matches!(self, Self::Noise)
+    }
+}
+
+impl FromStr for CurationKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "decision" => Ok(Self::Decision),
+            "preference" => Ok(Self::Preference),
+            "resolution" => Ok(Self::Resolution),
+            "noise" => Ok(Self::Noise),
+            other => Err(anyhow!(
+                "invalid curation_kind '{}'; expected one of: decision, preference, resolution, noise",
+                other
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for CurationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub const TOOL_SEARCH_MEMORY: &str = "search_memory";
+pub const TOOL_GET_SESSION_CONTEXT: &str = "get_session_context";
+pub const TOOL_GET_EVENT_DETAIL: &str = "get_event_detail";
+pub const TOOL_LIST_RECENT_SESSIONS: &str = "list_recent_sessions";
+pub const CLI_TOOL_SEARCH: &str = "cli_search";
+pub const CLI_TOOL_CONTEXT: &str = "cli_context";
+pub const CLI_TOOL_DETAIL: &str = "cli_detail";
+pub const CLI_TOOL_SESSIONS: &str = "cli_sessions";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub session_id: String,
@@ -173,6 +236,8 @@ pub struct SearchQuery {
     pub event_type: Option<EventType>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
+    pub curated_only: bool,
+    pub curation_kind: Option<CurationKind>,
     pub include_subagents: bool,
     pub max_per_session: Option<usize>,
     pub sort: SortOrder,
@@ -191,6 +256,8 @@ impl Default for SearchQuery {
             event_type: None,
             date_from: None,
             date_to: None,
+            curated_only: false,
+            curation_kind: None,
             include_subagents: true,
             max_per_session: None,
             sort: SortOrder::default(),
@@ -216,6 +283,12 @@ pub struct SearchHit {
     pub content_size: i64,
     pub truncated: bool,
     pub score: f64,
+    #[serde(skip)]
+    pub raw_bm25: Option<f64>,
+    #[serde(skip)]
+    pub age_days: Option<f64>,
+    #[serde(skip)]
+    pub project_matched: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,4 +402,46 @@ pub struct SyncReport {
     pub remaining_files: usize,
     pub elapsed_ms: u128,
     pub budget_reached: bool,
+    #[serde(default)]
+    pub events_curated: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageCandidateFeature {
+    pub event_id: i64,
+    pub rank: usize,
+    pub score: f64,
+    pub bm25: Option<f64>,
+    pub role: String,
+    pub event_type: String,
+    pub age_days: Option<f64>,
+    pub project_match: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolUsageCount {
+    pub tool_name: String,
+    pub calls: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUsageCount {
+    pub caller_agent: String,
+    pub calls: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub since: String,
+    pub total_calls: i64,
+    pub search_calls: i64,
+    pub zero_result_searches: i64,
+    pub zero_result_rate: f64,
+    pub repeated_query_rate: f64,
+    pub followed_up_searches: i64,
+    pub follow_up_rate: f64,
+    pub follow_up_mrr: Option<f64>,
+    pub avg_latency_ms: f64,
+    pub calls_by_tool: Vec<ToolUsageCount>,
+    pub calls_by_agent: Vec<AgentUsageCount>,
 }

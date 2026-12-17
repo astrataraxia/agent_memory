@@ -1,4 +1,6 @@
+pub mod curation;
 pub mod query;
+pub mod usage;
 pub mod writer;
 
 use crate::domain::{AgentStat, DbStats};
@@ -8,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 3;
 
 pub struct Storage {
     conn: Connection,
@@ -268,12 +270,58 @@ fn migrate(conn: &Connection) -> Result<()> {
             ",
         )
         .context("failed to execute initial SQLite schema migration")?;
-        conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])?;
-    } else {
+        conn.execute("PRAGMA user_version = 1", [])?;
+    } else if version == 1 {
         // Idempotently ensure newer optional columns exist on pre-existing local DBs.
         ensure_column(conn, "events", "source_byte_offset", "INTEGER")?;
         ensure_column(conn, "ingest_cursors", "head_sha", "TEXT")?;
         ensure_column(conn, "ingest_cursors", "tail_sha", "TEXT")?;
+    }
+
+    if version < 2 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS usage_log (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts               TEXT NOT NULL,
+                caller_agent     TEXT NOT NULL,
+                tool_name        TEXT NOT NULL,
+                query            TEXT,
+                result_count     INTEGER NOT NULL DEFAULT 0,
+                latency_ms       INTEGER NOT NULL DEFAULT 0,
+                relaxed_or       INTEGER NOT NULL DEFAULT 0,
+                candidates_json  TEXT,
+                target_event_ids TEXT,
+                linked_search_id INTEGER REFERENCES usage_log(id) ON DELETE SET NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_usage_log_ts ON usage_log(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_usage_log_tool_ts ON usage_log(tool_name, ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_usage_log_linked ON usage_log(linked_search_id);
+            ",
+        )
+        .context("failed to execute v2 usage_log schema migration")?;
+        conn.execute("PRAGMA user_version = 2", [])?;
+    }
+
+    if version < 3 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS event_curation (
+                event_id          INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                kind              TEXT NOT NULL,
+                confidence        REAL NOT NULL,
+                worth_saving_prob REAL NOT NULL,
+                model_name        TEXT NOT NULL,
+                classified_at     TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_event_curation_kind
+                ON event_curation(kind, worth_saving_prob DESC);
+            ",
+        )
+        .context("failed to execute v3 event_curation schema migration")?;
+        conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])?;
     }
 
     Ok(())

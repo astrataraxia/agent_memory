@@ -109,10 +109,17 @@ impl Storage {
             }
 
             sql.push_str(
-                ") AS score
+                " * CASE WHEN ec.kind IN ('decision', 'preference', 'resolution') THEN 1.25 WHEN ec.kind = 'noise' THEN 0.65 ELSE 1.0 END",
+            );
+
+            sql.push_str(
+                ") AS score,
+                 ABS(fts_matches.raw_bm25) AS raw_bm25,
+                 MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
                  FROM fts_matches
                  JOIN events e ON e.id = fts_matches.rowid
                  JOIN sessions s ON s.session_id = e.session_id
+                 LEFT JOIN event_curation ec ON ec.event_id = e.id
                  WHERE 1=1",
             );
         } else {
@@ -123,9 +130,12 @@ impl Storage {
                         e.content AS raw_content,
                         e.content_size,
                         e.truncated,
-                        0.0 AS score
+                        0.0 AS score,
+                        NULL AS raw_bm25,
+                        MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
+                 LEFT JOIN event_curation ec ON ec.event_id = e.id
                  WHERE 1=1",
             );
         }
@@ -194,6 +204,15 @@ impl Storage {
             bind_values.push(Value::Text(inclusive_date_upper_bound(date_to)));
         }
 
+        if q.curated_only {
+            sql.push_str(" AND ec.kind IN ('decision', 'preference', 'resolution')");
+        }
+
+        if let Some(kind) = q.curation_kind {
+            sql.push_str(" AND ec.kind = ?");
+            bind_values.push(Value::Text(kind.as_str().to_string()));
+        }
+
         match (use_fts, q.sort) {
             (true, SortOrder::Relevance) => {
                 sql.push_str(" ORDER BY score DESC, e.timestamp DESC, e.id DESC");
@@ -217,11 +236,29 @@ impl Storage {
         sql.push_str(" LIMIT ?");
         bind_values.push(Value::Integer(fetch_limit as i64));
 
+        let target_project = q
+            .project
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| q.boost_project.as_deref().filter(|s| !s.trim().is_empty()))
+            .map(normalize_cross_os_path)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
         let mut stmt = self.conn().prepare(&sql)?;
         let raw_rows = stmt
             .query_map(params_from_iter(bind_values.iter()), |row| {
                 let raw_content: String = row.get(11)?;
                 let kind_str: String = row.get(3)?;
+                let project_path: Option<String> = row.get(6)?;
+                let project_matched = target_project
+                    .as_deref()
+                    .zip(project_path.as_deref())
+                    .is_some_and(|(target, actual)| {
+                        normalize_cross_os_path(actual)
+                            .to_ascii_lowercase()
+                            .contains(target)
+                    });
                 let snippet = build_excerpt(&raw_content, &parsed.all_positive, 260);
                 Ok(SearchHit {
                     event_id: row.get(0)?,
@@ -230,7 +267,7 @@ impl Storage {
                     session_kind: kind_str.parse().unwrap_or(SessionKind::User),
                     parent_session_id: row.get(4)?,
                     session_title: row.get(5)?,
-                    project_path: row.get(6)?,
+                    project_path,
                     timestamp: row.get(7)?,
                     role: row.get(8)?,
                     event_type: row.get(9)?,
@@ -239,6 +276,9 @@ impl Storage {
                     content_size: row.get(12)?,
                     truncated: row.get::<_, i64>(13)? != 0,
                     score: row.get(14)?,
+                    raw_bm25: row.get(15)?,
+                    age_days: row.get(16)?,
+                    project_matched,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -679,6 +719,9 @@ fn parse_query(input: &str) -> ParsedQuery {
     let mut token_negated = false;
 
     for ch in input.chars() {
+        if ch == '\0' {
+            continue;
+        }
         match ch {
             '"' => {
                 if !in_quotes {
@@ -787,6 +830,9 @@ pub fn tokenize_query(input: &str) -> Vec<String> {
     let mut in_quotes = false;
 
     for ch in input.chars() {
+        if ch == '\0' {
+            continue;
+        }
         match ch {
             '"' => {
                 in_quotes = !in_quotes;

@@ -207,3 +207,196 @@ fn cli_negative_errors_force_sync_and_empty_db() {
     assert_eq!(stats["session_count"], 1);
     assert_eq!(stats["excluded_session_count"], 1);
 }
+
+#[test]
+fn cli_usage_records_search_context_and_respects_opt_out() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-cli-usage",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "CLI_USAGE_NEEDLE 질문"),
+            assistant_line(
+                1,
+                "2026-12-07T10:01:00Z",
+                Some("CLI_USAGE_NEEDLE 답변"),
+                None,
+                vec![],
+            ),
+        ],
+    );
+
+    let (ok, _, err) = run_cli(&env, &["sync"]);
+    assert!(ok, "sync failed: {}", err);
+
+    let (ok, out, err) = run_cli(&env, &["--json", "search", "CLI_USAGE_NEEDLE", "--no-sync"]);
+    assert!(ok, "search failed: {}", err);
+    let hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+    let first_id = hits[0]["event_id"].as_i64().unwrap().to_string();
+
+    let (ok, _, err) = run_cli(&env, &["context", &first_id]);
+    assert!(ok, "context failed: {}", err);
+
+    // Search with usage metrics disabled should NOT add a row
+    let bin = env!("CARGO_BIN_EXE_agent-memory");
+    let disabled_out = Command::new(bin)
+        .env("AGENT_MEMORY_USAGE_METRICS", "false")
+        .arg("--db")
+        .arg(&env.db_path)
+        .arg("--antigravity-home")
+        .arg(&env.ag_home)
+        .args(["search", "CLI_USAGE_NEEDLE", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(disabled_out.status.success());
+
+    let (ok, out, err) = run_cli(&env, &["--json", "usage", "--since", "7d"]);
+    assert!(ok, "usage failed: {}", err);
+    let summary: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(summary["total_calls"], 2);
+    assert_eq!(summary["search_calls"], 1);
+    assert_eq!(summary["followed_up_searches"], 1);
+    assert!((summary["follow_up_rate"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((summary["follow_up_mrr"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn cli_curation_filters_sync_no_curate_and_weird_inputs() {
+    use agent_memory::decision::CurationPrediction;
+    use agent_memory::domain::CurationKind;
+    use std::collections::BTreeMap;
+
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-cli-edge",
+        &[
+            user_line(0, "2026-12-07T10:00:00Z", "CLI_EDGE_KEY 단순 잡담"),
+            assistant_line(
+                1,
+                "2026-12-07T10:01:00Z",
+                Some("CLI_EDGE_KEY 아키텍처 결정 사항입니다."),
+                None,
+                vec![],
+            ),
+        ],
+    );
+
+    // 1. sync --no-curate --json must skip auto-curation (events_curated == 0)
+    let (ok, out, err) = run_cli(&env, &["--json", "sync", "--no-curate"]);
+    assert!(ok, "sync --no-curate failed: {}", err);
+    let rep: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["events_inserted"], 2);
+    assert_eq!(rep["events_curated"], 0);
+
+    // Seed curation labels directly so test does not depend on external ONNX model files
+    {
+        let storage = env.open_storage();
+        let rows = storage.list_uncurated_events(10, true).unwrap();
+        assert_eq!(rows.len(), 2);
+        storage
+            .upsert_event_curation(
+                rows[0].0,
+                &CurationPrediction {
+                    kind: CurationKind::Decision,
+                    confidence: 0.94,
+                    worth_saving_prob: 0.94,
+                    worth_saving: true,
+                    probs: BTreeMap::new(),
+                },
+                "test",
+            )
+            .unwrap();
+        storage
+            .upsert_event_curation(
+                rows[1].0,
+                &CurationPrediction {
+                    kind: CurationKind::Noise,
+                    confidence: 0.99,
+                    worth_saving_prob: 0.01,
+                    worth_saving: false,
+                    probs: BTreeMap::new(),
+                },
+                "test",
+            )
+            .unwrap();
+    }
+
+    // 2. search --curated-only & --kind decision
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "search",
+            "CLI_EDGE_KEY",
+            "--curated-only",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "search --curated-only failed: {}", err);
+    let curated_hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(curated_hits.len(), 1);
+    let ev_id = curated_hits[0]["event_id"].as_i64().unwrap().to_string();
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "search",
+            "CLI_EDGE_KEY",
+            "--kind",
+            "NOISE",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "search --kind NOISE failed: {}", err);
+    let noise_hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(noise_hits.len(), 1);
+    assert_ne!(noise_hits[0]["event_id"], curated_hits[0]["event_id"]);
+
+    // 3. Invalid --kind, invalid --since, missing IDs, missing model dir -> non-zero exit
+    let (ok, _, err) = run_cli(
+        &env,
+        &["search", "CLI_EDGE_KEY", "--kind", "bogus", "--no-sync"],
+    );
+    assert!(!ok, "invalid --kind must fail");
+    assert!(err.contains("invalid curation_kind"));
+
+    let (ok, _, err) = run_cli(&env, &["usage", "--since", "not_a_window"]);
+    assert!(!ok, "invalid --since must fail");
+    assert!(!err.is_empty());
+
+    let (ok, _, _) = run_cli(&env, &["context", "999999"]);
+    assert!(!ok, "missing context event_id must fail");
+
+    let (ok, _, _) = run_cli(&env, &["detail", "999999"]);
+    assert!(!ok, "missing detail event_id must fail");
+
+    let (ok, _, _) = run_cli(
+        &env,
+        &["curate", "--model-dir", "/non_existent_model_dir_xyz"],
+    );
+    assert!(!ok, "curate with missing model dir must fail");
+
+    // 4. detail with offset past end of content returns empty slice cleanly
+    let (ok, out, err) = run_cli(&env, &["--json", "detail", &ev_id, "--offset", "999999"]);
+    assert!(ok, "detail past offset failed: {}", err);
+    let detail: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(detail["returned_chars"], 0);
+    assert_eq!(detail["has_more"], false);
+
+    // 5. delete-session for non-existent session succeeds with 0 events
+    let (ok, out, err) = run_cli(&env, &["delete-session", "no-such-session-id"]);
+    assert!(ok, "delete non-existent session failed: {}", err);
+    assert!(out.contains("0 events"));
+
+    // 6. human-readable usage output formatting (with calls & empty DB n/a MRR)
+    let (ok, out, err) = run_cli(&env, &["usage", "--since", "all"]);
+    assert!(ok, "human usage failed: {}", err);
+    assert!(out.contains("Usage summary (since all):"));
+    assert!(out.contains("By tool:"));
+    assert!(out.contains("By agent:"));
+
+    let empty_env = FixtureEnv::new();
+    let (ok, out, err) = run_cli(&empty_env, &["usage"]);
+    assert!(ok, "empty usage failed: {}", err);
+    assert!(out.contains("Follow-up MRR:    n/a"));
+}

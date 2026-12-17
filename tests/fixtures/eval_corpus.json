@@ -1,0 +1,601 @@
+{
+  "sessions": [
+    {
+      "session_id": "eval-sqlite-wal",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-07T09:00:00Z",
+          "type": "user",
+          "content": "SQLite database is locked 에러가 동시 쓰기에서 발생합니다. 해결 방법이 뭔가요?"
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-07T09:01:00Z",
+          "type": "assistant",
+          "content": "PRAGMA journal_mode = WAL 과 busy_timeout = 5000 설정을 적용하면 동시 읽기/쓰기 락 충돌을 방지할 수 있습니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/agent_memory/src/storage/mod.rs" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-sqlite-old",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-09-01T09:00:00Z",
+          "type": "user",
+          "content": "SQLite 파일 백업 스크립트를 cron으로 돌리고 싶습니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-09-01T09:01:00Z",
+          "type": "assistant",
+          "content": "sqlite3 .backup 명령으로 안전하게 스냅샷을 떠서 아카이브하세요.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/legacy_ops/scripts/backup.sh" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-msvc-linker",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-06T14:00:00Z",
+          "type": "user",
+          "content": "Windows에서 cargo test 실행 시 LINK : fatal error LNK1181: cannot open input file 'advapi32.lib'가 납니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-06T14:00:10Z",
+          "type": "tool_result",
+          "content": "error: linking with `link.exe` failed: exit code: 1181\nLINK : fatal error LNK1181: cannot open input file 'advapi32.lib'"
+        },
+        {
+          "step_index": 2,
+          "timestamp": "2026-12-06T14:01:00Z",
+          "type": "assistant",
+          "content": "Windows SDK의 LIB 환경변수에 um\\x64와 ucrt\\x64 경로를 추가하면 LNK1181 링크 에러가 해결됩니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/agent_memory/Cargo.toml" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-k8s-oom",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-05T11:00:00Z",
+          "type": "user",
+          "content": "결제 워커 파드가 계속 OOMKilled (Exit Code 137)로 재시작됩니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-05T11:02:00Z",
+          "type": "assistant",
+          "content": "JVM 힙 상한(-XX:MaxRAMPercentage=70.0)을 명시하고 k8s memory limit을 2Gi로 상향 조정하세요.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/billing_service/k8s/deployment.yaml" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-react-loop",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-04T16:00:00Z",
+          "type": "user",
+          "content": "대시보드 컴포넌트에서 useEffect가 무한 렌더링 루프에 빠집니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-04T16:01:00Z",
+          "type": "assistant",
+          "content": "의존성 배열에 매 렌더마다 새로 생성되는 filterOptions 객체를 넣어서 발생했습니다. useMemo로 참조를 안정화하세요.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/web_console/src/Dashboard.tsx" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-jwt-refresh",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-03T10:00:00Z",
+          "type": "user",
+          "content": "리프레시 토큰 재사용 감지(Refresh Token Reuse Detection)를 Redis로 구현하는 패턴을 알려줘."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-03T10:02:00Z",
+          "type": "assistant",
+          "content": "토큰 패밀리 ID(family_id) 단위로 회전 이력을 저장하고, 이미 소비된 토큰이 다시 들어오면 해당 패밀리 전체를 즉시 무효화합니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/auth_gateway/src/token.rs" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-fts5-korean",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-07T08:00:00Z",
+          "type": "user",
+          "content": "한국어 1~2글자 키워드(예: 락, 훅)도 FTS5 trigram에서 검색되게 하려면 어떻게 하나요?"
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-07T08:01:00Z",
+          "type": "assistant",
+          "content": "3글자 이상 토큰은 FTS5 trigram 인덱스로 좁히고, 1~2글자 짧은 토큰은 LIKE ESCAPE 조건으로 하이브리드 결합하면 정확도와 속도를 모두 챙깁니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/agent_memory/src/storage/query.rs" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-mcp-nonce",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-07T10:00:00Z",
+          "type": "user",
+          "content": "과거 대화 로그에 프롬프트 인젝션이 섞여 있을 때 MCP 응답을 어떻게 격리하나요?"
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-07T10:01:00Z",
+          "type": "assistant",
+          "content": "매 응답마다 랜덤 16자 nonce를 생성해 <<agent-memory-data nonce>> 경계 태그로 감싸고 신뢰할 수 없는 과거 데이터 프리앰블을 붙입니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/agent_memory/src/mcp/format.rs" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-pgbouncer-pool",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-08T11:00:00Z",
+          "type": "user",
+          "content": "Postgres 컨테이너에서 FATAL: sorry, too many clients already (max_connections) 에러가 뜹니다. 커넥션 풀 고갈을 어떻게 막죠?"
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-08T11:01:00Z",
+          "type": "tool_result",
+          "content": "psycopg2.OperationalError: FATAL: sorry, too many clients already (max_connections=100)"
+        },
+        {
+          "step_index": 2,
+          "timestamp": "2026-12-08T11:02:00Z",
+          "type": "assistant",
+          "content": "PgBouncer를 transaction pooling 모드로 앞단에 두고 default_pool_size=25로 제한하면 Postgres max_connections 고갈을 방지할 수 있습니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/billing_service/docker-compose.yml" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-git-reflog",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-09T09:30:00Z",
+          "type": "user",
+          "content": "git rebase 하다가 충돌 풀고 잘못 reset --hard 했는데 이전 커밋을 복구할 수 있을까요?"
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-09T09:31:00Z",
+          "type": "assistant",
+          "content": "git reflog로 리베이스 직전 해시(HEAD@{2})를 확인한 뒤 git reset --hard HEAD@{2}를 실행하면 유실된 커밋을 복구할 수 있습니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/agent_memory/README.md" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-tokio-mutex",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-10T14:00:00Z",
+          "type": "user",
+          "content": "Rust async 함수에서 future cannot be sent between threads safely 에러가 std::sync::MutexGuard 때문에 발생합니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-10T14:01:00Z",
+          "type": "assistant",
+          "content": ".await 경계를 넘어 락을 유지해야 한다면 tokio::sync::Mutex를 사용하거나, std::sync::MutexGuard는 .await 전에 블록 스코프로 드롭해야 합니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/auth_gateway/src/worker.rs" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-python-uv-wheel",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-11T15:00:00Z",
+          "type": "user",
+          "content": "uv pip install 시 Rust 확장 모듈 휠 빌드에서 maturin failed to find rustc 에러가 납니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-11T15:01:00Z",
+          "type": "tool_result",
+          "content": "error: maturin failed: Cargo/rustc not found in PATH during PEP 517 wheel build"
+        },
+        {
+          "step_index": 2,
+          "timestamp": "2026-12-11T15:02:00Z",
+          "type": "assistant",
+          "content": "rustup toolchain을 PATH에 추가하거나 --only-binary :all: 옵션으로 사전 빌드된 manylinux 휠을 받도록 설정하세요.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/ml_pipeline/pyproject.toml" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-cors-credentials",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-12T10:00:00Z",
+          "type": "user",
+          "content": "프론트엔드에서 쿠키 포함 요청 시 CORS preflight 403 에러가 발생합니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-12T10:01:00Z",
+          "type": "assistant",
+          "content": "Access-Control-Allow-Credentials: true를 쓸 때는 Access-Control-Allow-Origin에 와일드카드(*)를 쓸 수 없으므로 명시적 도메인을 반환해야 합니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/web_console/src/cors.ts" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-nginx-502",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-13T17:00:00Z",
+          "type": "user",
+          "content": "Nginx 리버스 프록시에서 간헐적으로 502 Bad Gateway가 뜹니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-13T17:00:10Z",
+          "type": "tool_result",
+          "content": "upstream prematurely closed connection while reading response header from upstream, upstream: http://127.0.0.1:8080"
+        },
+        {
+          "step_index": 2,
+          "timestamp": "2026-12-13T17:02:00Z",
+          "type": "assistant",
+          "content": "백엔드(8080)의 keepalive_timeout이 Nginx보다 짧아 소켓이 먼저 닫혀 발생한 문제입니다. 업스트림 keepalive_timeout을 65s 이상으로 늘리세요.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/auth_gateway/nginx/proxy.conf" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-broker-old-redis",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-08-15T10:00:00Z",
+          "type": "user",
+          "content": "초기 이벤트 브로커 아키텍처로 무엇을 쓸지 결정합시다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-08-15T10:02:00Z",
+          "type": "assistant",
+          "content": "아키텍처 결정: 초기 프로토타입 단계에서는 단순한 Redis Pub/Sub을 이벤트 브로커로 채택합니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/billing_service/docs/adr-001.md" } }
+          ]
+        }
+      ]
+    },
+    {
+      "session_id": "eval-broker-new-nats",
+      "events": [
+        {
+          "step_index": 0,
+          "timestamp": "2026-12-14T10:00:00Z",
+          "type": "user",
+          "content": "메시지 유실 방지와 영속성 때문에 이벤트 브로커 아키텍처 결정을 다시 해야 합니다."
+        },
+        {
+          "step_index": 1,
+          "timestamp": "2026-12-14T10:02:00Z",
+          "type": "assistant",
+          "content": "아키텍처 결정 업데이트: 기존 Redis Pub/Sub 결정을 폐기하고 영속 스트림과 재처리를 지원하는 NATS JetStream으로 마이그레이션합니다.",
+          "tool_calls": [
+            { "name": "read_file", "args": { "Path": "C:/workspace/billing_service/docs/adr-004.md" } }
+          ]
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "name": "korean_sqlite_wal_lock",
+      "category": "korean_hybrid",
+      "query": "SQLite 락 충돌",
+      "boost_project": "agent_memory",
+      "expected_session": "eval-sqlite-wal",
+      "expected_substring": "WAL"
+    },
+    {
+      "name": "code_identifier_busy_timeout",
+      "category": "exact_code",
+      "query": "busy_timeout",
+      "boost_project": null,
+      "expected_session": "eval-sqlite-wal",
+      "expected_substring": "busy_timeout"
+    },
+    {
+      "name": "msvc_linker_error_code",
+      "category": "exact_code",
+      "query": "LNK1181 advapi32.lib",
+      "boost_project": null,
+      "expected_session": "eval-msvc-linker",
+      "expected_substring": "LNK1181"
+    },
+    {
+      "name": "k8s_oomkilled_exit_137",
+      "category": "exact_code",
+      "query": "OOMKilled 137",
+      "boost_project": null,
+      "expected_session": "eval-k8s-oom",
+      "expected_substring": "OOMKilled"
+    },
+    {
+      "name": "jvm_heap_flag",
+      "category": "exact_code",
+      "query": "MaxRAMPercentage",
+      "boost_project": null,
+      "expected_session": "eval-k8s-oom",
+      "expected_substring": "MaxRAMPercentage"
+    },
+    {
+      "name": "react_useeffect_loop",
+      "category": "korean_hybrid",
+      "query": "useEffect 무한 렌더링",
+      "boost_project": null,
+      "expected_session": "eval-react-loop",
+      "expected_substring": "useEffect"
+    },
+    {
+      "name": "jwt_reuse_detection",
+      "category": "user_vs_assistant",
+      "query": "리프레시 토큰 family_id",
+      "boost_project": null,
+      "expected_session": "eval-jwt-refresh",
+      "expected_substring": "family_id",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "korean_short_token_hybrid",
+      "category": "korean_hybrid",
+      "query": "trigram 훅",
+      "boost_project": null,
+      "expected_session": "eval-fts5-korean",
+      "expected_substring": "trigram"
+    },
+    {
+      "name": "prompt_injection_nonce_framing",
+      "category": "user_vs_assistant",
+      "query": "프롬프트 인젝션 nonce",
+      "boost_project": null,
+      "expected_session": "eval-mcp-nonce",
+      "expected_substring": "nonce",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "negation_disambiguates_sqlite_backup",
+      "category": "negation",
+      "query": "SQLite -WAL -락",
+      "boost_project": null,
+      "expected_session": "eval-sqlite-old",
+      "expected_substring": "backup"
+    },
+    {
+      "name": "or_fallback_recovers_partial_terms",
+      "category": "paraphrase_or_fallback",
+      "query": "OOMKilled 존재하지않는키워드XYZ",
+      "boost_project": null,
+      "expected_session": "eval-k8s-oom",
+      "expected_substring": "OOMKilled"
+    },
+    {
+      "name": "project_boost_prefers_current_workspace",
+      "category": "project_boost",
+      "query": "SQLite",
+      "boost_project": "agent_memory",
+      "expected_session": "eval-sqlite-wal",
+      "expected_substring": "SQLite"
+    },
+    {
+      "name": "pgbouncer_pool_exhaustion",
+      "category": "user_vs_assistant",
+      "query": "Postgres max_connections PgBouncer",
+      "boost_project": null,
+      "expected_session": "eval-pgbouncer-pool",
+      "expected_substring": "default_pool_size",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "pgbouncer_paraphrase_or_fallback",
+      "category": "paraphrase_or_fallback",
+      "query": "Postgres 커넥션 풀 고갈 해법",
+      "boost_project": null,
+      "expected_session": "eval-pgbouncer-pool",
+      "expected_substring": "PgBouncer"
+    },
+    {
+      "name": "git_reflog_recovery_solution",
+      "category": "user_vs_assistant",
+      "query": "git rebase reflog 복구",
+      "boost_project": null,
+      "expected_session": "eval-git-reflog",
+      "expected_substring": "HEAD@{2}",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "tokio_mutex_across_await",
+      "category": "user_vs_assistant",
+      "query": "MutexGuard async future cannot be sent",
+      "boost_project": null,
+      "expected_session": "eval-tokio-mutex",
+      "expected_substring": "tokio::sync::Mutex",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "python_uv_maturin_rustc",
+      "category": "user_vs_assistant",
+      "query": "uv maturin rustc wheel build",
+      "boost_project": null,
+      "expected_session": "eval-python-uv-wheel",
+      "expected_substring": "only-binary",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "cors_credentials_wildcard_forbidden",
+      "category": "user_vs_assistant",
+      "query": "CORS preflight 403 쿠키",
+      "boost_project": null,
+      "expected_session": "eval-cors-credentials",
+      "expected_substring": "Access-Control-Allow-Credentials",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "nginx_502_keepalive_timeout",
+      "category": "user_vs_assistant",
+      "query": "Nginx 502 Bad Gateway 8080",
+      "boost_project": null,
+      "expected_session": "eval-nginx-502",
+      "expected_substring": "keepalive_timeout",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "decision_recency_nats_supersedes_redis",
+      "category": "decision_recency",
+      "query": "이벤트 브로커 아키텍처 결정",
+      "boost_project": "billing_service",
+      "expected_session": "eval-broker-new-nats",
+      "expected_substring": "JetStream",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "negation_old_redis_broker",
+      "category": "negation",
+      "query": "이벤트 브로커 -JetStream -NATS",
+      "boost_project": null,
+      "expected_session": "eval-broker-old-redis",
+      "expected_substring": "Redis Pub/Sub"
+    },
+    {
+      "name": "project_boost_auth_gateway_nginx",
+      "category": "project_boost",
+      "query": "upstream",
+      "boost_project": "auth_gateway",
+      "expected_session": "eval-nginx-502",
+      "expected_substring": "upstream"
+    },
+    {
+      "name": "korean_short_token_lock_in_tokio",
+      "category": "korean_hybrid",
+      "query": "락 .await",
+      "boost_project": null,
+      "expected_session": "eval-tokio-mutex",
+      "expected_substring": "tokio::sync::Mutex"
+    },
+    {
+      "name": "or_fallback_cors_missing_term",
+      "category": "paraphrase_or_fallback",
+      "query": "preflight 존재하지않는CORS키워드",
+      "boost_project": null,
+      "expected_session": "eval-cors-credentials",
+      "expected_substring": "Access-Control-Allow-Credentials"
+    },
+    {
+      "name": "exact_code_usememo_fix",
+      "category": "exact_code",
+      "query": "filterOptions useMemo",
+      "boost_project": null,
+      "expected_session": "eval-react-loop",
+      "expected_substring": "useMemo"
+    },
+    {
+      "name": "exact_code_pep517_maturin",
+      "category": "exact_code",
+      "query": "PEP 517 maturin",
+      "boost_project": null,
+      "expected_session": "eval-python-uv-wheel",
+      "expected_substring": "maturin"
+    },
+    {
+      "name": "user_vs_assistant_wal_solution",
+      "category": "user_vs_assistant",
+      "query": "SQLite 동시 쓰기 락 방지",
+      "boost_project": null,
+      "expected_session": "eval-sqlite-wal",
+      "expected_substring": "PRAGMA journal_mode = WAL",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "user_vs_assistant_k8s_solution",
+      "category": "user_vs_assistant",
+      "query": "결제 워커 파드 memory limit",
+      "boost_project": null,
+      "expected_session": "eval-k8s-oom",
+      "expected_substring": "2Gi",
+      "expected_role": "assistant"
+    },
+    {
+      "name": "negation_react_without_usememo",
+      "category": "negation",
+      "query": "useEffect -useMemo",
+      "boost_project": null,
+      "expected_session": "eval-react-loop",
+      "expected_substring": "useEffect"
+    },
+    {
+      "name": "paraphrase_nginx_socket_closed",
+      "category": "paraphrase_or_fallback",
+      "query": "업스트림 소켓 65s 설정",
+      "boost_project": null,
+      "expected_session": "eval-nginx-502",
+      "expected_substring": "65s"
+    }
+  ]
+}

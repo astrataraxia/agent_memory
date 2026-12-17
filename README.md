@@ -16,7 +16,12 @@ Local raw event log memory for AI coding agents, backed by Rust and SQLite FTS5.
 On Linux:
 
 ```bash
+# Default zero-dependency single binary
 cargo build --release
+
+# Optional local ONNX INT8 decision/curation support
+cargo build --release --features decision
+
 cp target/release/agent-memory ~/.local/bin/agent-memory
 ```
 
@@ -43,6 +48,15 @@ agent-memory compact
 agent-memory search "SQLite 락"
 agent-memory search "trigram" --role assistant --limit 5 --recent
 agent-memory search "버그" --no-subagents
+agent-memory search "SQLite" --curated-only
+agent-memory search "아키텍처" --kind decision
+
+# Local usage metrics & implicit follow-up MRR
+agent-memory usage --since 7d
+
+# Curate conversation messages locally with ONNX INT8 (requires --features decision)
+agent-memory curate --limit 200
+agent-memory curate --text "앞으로 Python 패키지는 uv로 통일해줘."
 
 # Read surrounding conversation context or full event detail
 agent-memory context 42 --before 3 --after 3
@@ -85,6 +99,10 @@ Defaults require no setup:
 max_tool_result_bytes = 16384
 lazy_sync_budget_ms = 1500
 redact_secrets = true
+usage_metrics = true
+auto_curate = true
+auto_curate_limit = 50
+# curation_model_dir = "/path/to/models/curation"
 exclude_sessions = []
 ```
 

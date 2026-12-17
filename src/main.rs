@@ -1,5 +1,11 @@
 use agent_memory::config::Config;
-use agent_memory::domain::{EventType, Role, SearchQuery, SessionKind, SortOrder};
+use agent_memory::decision::{
+    curate_pending_best_effort, resolve_curation_model_dir, CurationClassifier,
+};
+use agent_memory::domain::{
+    CurationKind, EventType, Role, SearchQuery, SessionKind, SortOrder, CLI_TOOL_CONTEXT,
+    CLI_TOOL_DETAIL, CLI_TOOL_SEARCH, CLI_TOOL_SESSIONS,
+};
 use agent_memory::ingest;
 use agent_memory::ingest::antigravity::read_raw_content_at_offset_or_line;
 use agent_memory::mcp;
@@ -7,7 +13,7 @@ use agent_memory::storage::Storage;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -46,6 +52,10 @@ enum Commands {
         /// Clear synced events/sessions/cursors and re-index everything cleanly (preserves excluded sessions)
         #[arg(long)]
         force: bool,
+
+        /// Skip automatic curation of unclassified messages after syncing
+        #[arg(long)]
+        no_curate: bool,
     },
 
     /// Search past events using native SQLite FTS5 (trigram + short-token fallback)
@@ -76,6 +86,14 @@ enum Commands {
 
         #[arg(long)]
         to: Option<String>,
+
+        /// Return only curated high-signal events (decision, preference, resolution)
+        #[arg(long)]
+        curated_only: bool,
+
+        /// Filter by exact curation kind (decision, preference, resolution, noise)
+        #[arg(long)]
+        kind: Option<String>,
 
         /// Exclude internal subagent sessions from search results
         #[arg(long)]
@@ -145,6 +163,32 @@ enum Commands {
     /// Show database size, session/event counts, and sync status
     Stats,
 
+    /// Show local tool usage metrics and implicit follow-up quality
+    Usage {
+        /// Relative time window (e.g. 7d, 24h, 30m, or all)
+        #[arg(long, default_value = "7d")]
+        since: String,
+    },
+
+    /// Classify events using local ONNX INT8 curation model (requires --features decision)
+    Curate {
+        /// Max unclassified events to process in this run
+        #[arg(short, long, default_value_t = 100)]
+        limit: usize,
+
+        /// Include tool_call and tool_result events too (default: conversation messages only)
+        #[arg(long)]
+        all_events: bool,
+
+        /// Override local ONNX curation model directory
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+
+        /// Classify a single ad-hoc text string without writing to SQLite
+        #[arg(long)]
+        text: Option<String>,
+    },
+
     /// Merge FTS5 index segments and vacuum freed pages to shrink DB size
     Compact,
 
@@ -168,7 +212,11 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Mcp => mcp::run_stdio_server(cfg),
-        Commands::Sync { budget_ms, force } => {
+        Commands::Sync {
+            budget_ms,
+            force,
+            no_curate,
+        } => {
             let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? else {
                 return Err(anyhow!(
                     "another agent-memory sync process is already running for {}",
@@ -180,23 +228,50 @@ fn main() -> Result<()> {
                 storage.clear_synced_data()?;
             }
             let adapters = ingest::default_adapters(&cfg);
+            let t0 = Instant::now();
             let budget = budget_ms.map(Duration::from_millis);
-            let report = ingest::sync_all(&mut storage, &adapters, &cfg, budget)?;
+            let mut report = ingest::sync_all(&mut storage, &adapters, &cfg, budget)?;
             if force {
                 storage.optimize_fts(true)?;
             } else if report.events_inserted >= 200 || report.files_synced >= 5 {
                 storage.optimize_fts(false)?;
             }
 
+            if !no_curate && cfg.auto_curate && !report.budget_reached {
+                let remaining_budget = budget.map(|b| b.saturating_sub(t0.elapsed()));
+                let has_time = remaining_budget.is_none_or(|rem| !rem.is_zero());
+                if has_time {
+                    match curate_pending_best_effort(
+                        &storage,
+                        &cfg,
+                        cfg.auto_curate_limit,
+                        remaining_budget,
+                    ) {
+                        Ok(curate_report) => {
+                            report.events_curated = curate_report.classified;
+                        }
+                        Err(err) => {
+                            eprintln!("[agent-memory] auto-curate warning: {}", err);
+                        }
+                    }
+                }
+            }
+
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
+                let curated_tag = if report.events_curated > 0 {
+                    format!(" | curated {} msgs", report.events_curated)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Synced {}/{} files | +{} inserted ({} skipped) | {} ms{}",
+                    "Synced {}/{} files | +{} inserted ({} skipped){} | {} ms{}",
                     report.files_synced,
                     report.files_scanned,
                     report.events_inserted,
                     report.events_skipped,
+                    curated_tag,
                     report.elapsed_ms,
                     if report.budget_reached {
                         format!(" [budget reached, {} remaining]", report.remaining_files)
@@ -217,6 +292,8 @@ fn main() -> Result<()> {
             event_type,
             from,
             to,
+            curated_only,
+            kind,
             no_subagents,
             max_per_session,
             recent,
@@ -240,9 +317,14 @@ fn main() -> Result<()> {
                 .as_deref()
                 .map(str::parse::<EventType>)
                 .transpose()?;
+            let parsed_kind = kind
+                .as_deref()
+                .map(str::parse::<CurationKind>)
+                .transpose()?;
 
-            let hits = storage.search(&SearchQuery {
-                query,
+            let t0 = Instant::now();
+            let search_res = storage.search_with_meta(&SearchQuery {
+                query: query.clone(),
                 source_agent: agent,
                 project,
                 boost_project: None,
@@ -251,6 +333,8 @@ fn main() -> Result<()> {
                 event_type: parsed_event_type,
                 date_from: from,
                 date_to: to,
+                curated_only,
+                curation_kind: parsed_kind,
                 include_subagents: !no_subagents,
                 max_per_session: if max_per_session == 0 {
                     None
@@ -264,6 +348,18 @@ fn main() -> Result<()> {
                 },
                 limit,
             })?;
+            if cfg.usage_metrics {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_search_usage(
+                    "cli",
+                    CLI_TOOL_SEARCH,
+                    &query,
+                    &search_res.hits,
+                    search_res.relaxed_or,
+                    elapsed_ms,
+                );
+            }
+            let hits = search_res.hits;
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
@@ -309,7 +405,18 @@ fn main() -> Result<()> {
             max_chars,
         } => {
             let storage = Storage::open(&cfg.db_path)?;
+            let t0 = Instant::now();
             let ctx = storage.get_session_context(event_id, before, after, max_chars)?;
+            if cfg.usage_metrics {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_followup_usage(
+                    "cli",
+                    CLI_TOOL_CONTEXT,
+                    &[event_id],
+                    ctx.events.len(),
+                    elapsed_ms,
+                );
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&ctx)?);
             } else {
@@ -339,6 +446,7 @@ fn main() -> Result<()> {
         } => {
             let storage = Storage::open(&cfg.db_path)?;
             let redact = cfg.redact_secrets;
+            let t0 = Instant::now();
             let detail = storage.get_event_detail_with_offset(
                 event_id,
                 offset,
@@ -348,6 +456,16 @@ fn main() -> Result<()> {
                     read_raw_content_at_offset_or_line(file, byte_offset, line, redact)
                 },
             )?;
+            if cfg.usage_metrics {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_followup_usage(
+                    "cli",
+                    CLI_TOOL_DETAIL,
+                    &[event_id],
+                    1,
+                    elapsed_ms,
+                );
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             } else {
@@ -392,12 +510,22 @@ fn main() -> Result<()> {
                 }
             }
 
+            let t0 = Instant::now();
             let sessions = storage.list_recent_sessions(
                 project.as_deref(),
                 agent.as_deref(),
                 include_subagents,
                 limit,
             )?;
+            if cfg.usage_metrics {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_other_usage(
+                    "cli",
+                    CLI_TOOL_SESSIONS,
+                    sessions.len(),
+                    elapsed_ms,
+                );
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&sessions)?);
             } else if sessions.is_empty() {
@@ -448,6 +576,133 @@ fn main() -> Result<()> {
                         "  - {}: {} sessions, {} events",
                         a.source_agent, a.sessions, a.events
                     );
+                }
+            }
+            Ok(())
+        }
+        Commands::Usage { since } => {
+            let storage = Storage::open(&cfg.db_path)?;
+            let summary = storage.usage_summary(&since)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("Usage summary (since {}):", summary.since);
+                println!("  Total calls:      {}", summary.total_calls);
+                println!("  Search calls:     {}", summary.search_calls);
+                println!(
+                    "  Zero-result rate: {:.1}% ({}/{})",
+                    summary.zero_result_rate * 100.0,
+                    summary.zero_result_searches,
+                    summary.search_calls
+                );
+                println!(
+                    "  Repeated queries: {:.1}%",
+                    summary.repeated_query_rate * 100.0
+                );
+                println!(
+                    "  Follow-up rate:   {:.1}% ({}/{})",
+                    summary.follow_up_rate * 100.0,
+                    summary.followed_up_searches,
+                    summary.search_calls
+                );
+                match summary.follow_up_mrr {
+                    Some(mrr) => println!("  Follow-up MRR:    {:.3}", mrr),
+                    None => println!("  Follow-up MRR:    n/a"),
+                }
+                println!("  Avg latency:      {:.1} ms", summary.avg_latency_ms);
+                if !summary.calls_by_tool.is_empty() {
+                    println!("  By tool:");
+                    for t in &summary.calls_by_tool {
+                        println!("    - {}: {}", t.tool_name, t.calls);
+                    }
+                }
+                if !summary.calls_by_agent.is_empty() {
+                    println!("  By agent:");
+                    for a in &summary.calls_by_agent {
+                        println!("    - {}: {}", a.caller_agent, a.calls);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::Curate {
+            limit,
+            all_events,
+            model_dir,
+            text,
+        } => {
+            let dir = model_dir.unwrap_or_else(|| resolve_curation_model_dir(&cfg));
+            let mut clf = CurationClassifier::load(&dir)?;
+
+            if let Some(sample) = text {
+                let t0 = Instant::now();
+                let pred = clf.classify(&sample)?;
+                let elapsed_ms = t0.elapsed().as_millis();
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "prediction": pred,
+                            "elapsed_ms": elapsed_ms,
+                            "model_dir": dir.display().to_string(),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "kind={} (conf={:.3}) | worth_saving={} ({:.3}) | {} ms",
+                        pred.kind,
+                        pred.confidence,
+                        pred.worth_saving,
+                        pred.worth_saving_prob,
+                        elapsed_ms
+                    );
+                }
+                return Ok(());
+            }
+
+            let storage = Storage::open(&cfg.db_path)?;
+            let pending = storage.list_uncurated_events(limit, !all_events)?;
+            let t0 = Instant::now();
+            let mut batch_counts: std::collections::BTreeMap<CurationKind, usize> =
+                std::collections::BTreeMap::new();
+            let model_name = clf.model_name().to_string();
+
+            for (ev_id, role, ev_type, content) in &pending {
+                let input = format!("[{}/{}] {}", role, ev_type, content.trim());
+                let pred = clf.classify(&input)?;
+                *batch_counts.entry(pred.kind).or_insert(0) += 1;
+                storage.upsert_event_curation(*ev_id, &pred, &model_name)?;
+            }
+
+            let elapsed_ms = t0.elapsed().as_millis();
+            let total_counts = storage.curation_counts()?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "classified": pending.len(),
+                        "elapsed_ms": elapsed_ms,
+                        "batch_counts": batch_counts,
+                        "total_counts": total_counts,
+                    }))?
+                );
+            } else {
+                let avg_ms = if pending.is_empty() {
+                    0.0
+                } else {
+                    elapsed_ms as f64 / pending.len() as f64
+                };
+                println!(
+                    "Curated {} events in {} ms ({:.1} ms/event)",
+                    pending.len(),
+                    elapsed_ms,
+                    avg_ms
+                );
+                if !batch_counts.is_empty() {
+                    println!("  Batch: {:?}", batch_counts);
+                }
+                if !total_counts.is_empty() {
+                    println!("  Total curated in DB: {:?}", total_counts);
                 }
             }
             Ok(())
