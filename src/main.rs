@@ -9,6 +9,7 @@ use agent_memory::domain::{
 use agent_memory::ingest;
 use agent_memory::ingest::antigravity::read_raw_content_at_offset_or_line;
 use agent_memory::mcp;
+use agent_memory::report::{build_report, render_html, ReportOptions};
 use agent_memory::storage::Storage;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
@@ -168,6 +169,33 @@ enum Commands {
         /// Relative time window (e.g. 7d, 24h, 30m, or all)
         #[arg(long, default_value = "7d")]
         since: String,
+    },
+
+    /// Generate a self-contained single-file HTML report of memory contents, curation, and usage
+    Report {
+        /// Output HTML file path (use '-' to write HTML to stdout)
+        #[arg(short, long, default_value = "agent-memory-report.html")]
+        out: PathBuf,
+
+        /// Relative time window for usage metrics (e.g. 30d, 7d, 24h, or all)
+        #[arg(long, default_value = "30d")]
+        since: String,
+
+        /// Max curated events to embed in the report
+        #[arg(long, default_value_t = 100)]
+        curated_limit: usize,
+
+        /// Max sessions to embed in the report
+        #[arg(long, default_value_t = 50)]
+        session_limit: usize,
+
+        /// Max top/zero-result/recent usage queries to embed
+        #[arg(long, default_value_t = 50)]
+        query_limit: usize,
+
+        /// Include internal subagent sessions in the sessions table
+        #[arg(long)]
+        include_subagents: bool,
     },
 
     /// Classify events using local ONNX INT8 curation model (requires --features decision)
@@ -622,6 +650,47 @@ fn main() -> Result<()> {
                         println!("    - {}: {}", a.caller_agent, a.calls);
                     }
                 }
+            }
+            Ok(())
+        }
+        Commands::Report {
+            out,
+            since,
+            curated_limit,
+            session_limit,
+            query_limit,
+            include_subagents,
+        } => {
+            let storage = Storage::open(&cfg.db_path)?;
+            let opts = ReportOptions {
+                since,
+                curated_limit,
+                session_limit,
+                query_limit,
+                include_subagents,
+            };
+            let data = build_report(&storage, &opts)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+                return Ok(());
+            }
+            let html = render_html(&data)?;
+            if out.as_os_str() == "-" {
+                print!("{}", html);
+            } else {
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&out, html.as_bytes())?;
+                println!(
+                    "Wrote HTML report to {} ({} sessions, {} events, {} usage calls)",
+                    out.display(),
+                    data.stats.session_count,
+                    data.stats.event_count,
+                    data.usage.total_calls
+                );
             }
             Ok(())
         }

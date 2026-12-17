@@ -54,6 +54,9 @@ agent-memory search "아키텍처" --kind decision
 # Local usage metrics & implicit follow-up MRR
 agent-memory usage --since 7d
 
+# Generate a self-contained single-file HTML report (usage, curation, sessions, storage)
+agent-memory report --out report.html --since 30d
+
 # Curate conversation messages locally with ONNX INT8 (requires --features decision)
 agent-memory curate --limit 200
 agent-memory curate --text "앞으로 Python 패키지는 uv로 통일해줘."

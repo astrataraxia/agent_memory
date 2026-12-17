@@ -400,3 +400,73 @@ fn cli_curation_filters_sync_no_curate_and_weird_inputs() {
     assert!(ok, "empty usage failed: {}", err);
     assert!(out.contains("Follow-up MRR:    n/a"));
 }
+
+#[test]
+fn report_generates_self_contained_html_and_json() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-cli-report",
+        &[
+            common::user_line(
+                0,
+                "2026-12-15T10:00:00Z",
+                "CLI_REPORT_MARKER 결정 사항 기록",
+            ),
+            common::assistant_line(
+                1,
+                "2026-12-15T10:00:05Z",
+                Some("CLI_REPORT_MARKER 내용을 저장했습니다."),
+                None,
+                vec![],
+            ),
+        ],
+    );
+
+    let (ok, _, err) = run_cli(&env, &["sync"]);
+    assert!(ok, "sync failed: {}", err);
+
+    // Trigger both a matching search and a zero-result search so usage sections are populated.
+    let (ok, _, err) = run_cli(&env, &["search", "CLI_REPORT_MARKER", "--no-sync"]);
+    assert!(ok, "search hit failed: {}", err);
+    let (ok, _, err) = run_cli(&env, &["search", "NO_SUCH_TERM_XYZ_999", "--no-sync"]);
+    assert!(ok, "search miss failed: {}", err);
+
+    // 1. Write HTML file to disk
+    let report_path = env.tmp.path().join("nested").join("memory-report.html");
+    let report_path_str = report_path.to_str().unwrap().to_string();
+    let (ok, out, err) = run_cli(
+        &env,
+        &["report", "--out", &report_path_str, "--since", "all"],
+    );
+    assert!(ok, "report --out failed: {}", err);
+    assert!(out.contains("Wrote HTML report to"));
+    let html = std::fs::read_to_string(&report_path).unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("agent-memory Report"));
+    assert!(html.contains("NO_SUCH_TERM_XYZ_999"));
+    assert!(html.contains("sess-cli-report"));
+
+    // 2. Write HTML to stdout via --out -
+    let (ok, out, err) = run_cli(&env, &["report", "--out", "-", "--since", "all"]);
+    assert!(ok, "report --out - failed: {}", err);
+    assert!(out.starts_with("<!DOCTYPE html>"));
+    assert!(out.contains("NO_SUCH_TERM_XYZ_999"));
+
+    // 3. JSON output mode
+    let (ok, out, err) = run_cli(&env, &["--json", "report", "--since", "all"]);
+    assert!(ok, "report --json failed: {}", err);
+    let data: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(data["stats"]["session_count"], 1);
+    assert_eq!(data["stats"]["event_count"], 2);
+    assert_eq!(data["usage"]["zero_result_searches"], 1);
+    assert_eq!(
+        data["zero_result_queries"][0]["query"],
+        "NO_SUCH_TERM_XYZ_999"
+    );
+    assert_eq!(data["sessions"][0]["session_id"], "sess-cli-report");
+
+    // 4. Invalid --since fails cleanly
+    let (ok, _, err) = run_cli(&env, &["report", "--since", "bad_window"]);
+    assert!(!ok, "invalid --since should fail");
+    assert!(!err.is_empty());
+}
