@@ -1,8 +1,51 @@
+# Rust build artifacts
 /target
+**/*.rs.bk
+*.pdb
+
+# Local SQLite databases & lock files
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sync.lock
+
+# Secrets & local environment/config overrides
+.env
+.env.*
+!.env.example
+config.local.toml
+
+# Local ML models, weights, archives & real user logs
+models/
+*.onnx
+*.onnx.data
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.bin
+*.zip
+*.tar.gz
+notebooks/real_labels*.jsonl
+notebooks/*_candidates*.json
+notebooks/outputs/
+
+# Python / Jupyter / analysis caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.quarkify/
+
+# OS, editor & temporary files
 .DS_Store
 Thumbs.db
-notebooks/real_labels*.jsonl
-.quarkify/
+*.log
+*.swp
+*.swo
+.idea/
+.vscode/
