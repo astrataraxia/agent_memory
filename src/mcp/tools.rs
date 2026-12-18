@@ -1,13 +1,15 @@
 use crate::config::Config;
 use crate::domain::{
-    CurationKind, EventType, Role, SearchQuery, SortOrder, TOOL_GET_EVENT_DETAIL,
-    TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_SEARCH_MEMORY,
+    CuratedMemoryInput, CuratedMemoryKind, CuratedMemoryStatus, CurationKind, EventType,
+    RecallQuery, Role, SearchQuery, SortOrder, TOOL_GET_EVENT_DETAIL, TOOL_GET_SESSION_CONTEXT,
+    TOOL_LIST_RECENT_SESSIONS, TOOL_RECALL, TOOL_REMEMBER, TOOL_SEARCH_MEMORY,
 };
 use crate::ingest;
 use crate::ingest::antigravity::read_raw_content_at_offset_or_line;
 use crate::mcp::format::{
     format_context_compact, format_detail_compact, format_details_batch_compact,
-    format_search_compact, format_sessions_compact, frame_untrusted, BatchDetailItem,
+    format_recall_compact, format_remember_compact, format_search_compact, format_sessions_compact,
+    frame_untrusted, BatchDetailItem,
 };
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
@@ -335,6 +337,117 @@ pub fn tool_definitions() -> Value {
                         "enum": ["compact", "json"],
                         "default": "compact",
                         "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
+                    }
+                }
+            }
+        },
+        {
+            "name": "remember",
+            "description": "Save a curated memory (pattern, troubleshooting, preference, or session_summary) while keeping raw logs intact. Use topic_key (e.g. 'infra/nfs-mount') to supersede older versions of the same topic; check existing topics first with recall(list_topics=true) to avoid duplicates.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind", "title", "summary"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["pattern", "troubleshooting", "preference", "session_summary"],
+                        "description": "pattern (how/why something succeeded), troubleshooting (recurring issue + fix), preference (ongoing user rule/style), or session_summary (compressed session recap)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "One-line concise title shown in compact recall indexes."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Core takeaway, decision rationale, or checklist (3-5 lines)."
+                    },
+                    "details": {
+                        "type": "string",
+                        "description": "Optional detailed commands, snippets, or context."
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional project path scope. Omit for global/cross-project knowledge."
+                    },
+                    "topic_key": {
+                        "type": "string",
+                        "description": "Normalized topic slug (e.g. 'infra/nfs-mount'). Reusing an existing topic_key in the same scope supersedes the previous active entry."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional lowercase keyword tags."
+                    },
+                    "source_session_id": {
+                        "type": "string",
+                        "description": "Optional session_id this memory was distilled from."
+                    },
+                    "source_event_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Optional raw event IDs supporting this memory."
+                    },
+                    "response_format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact"
+                    }
+                }
+            }
+        },
+        {
+            "name": "recall",
+            "description": "Recall curated memories (patterns, troubleshooting playbooks, preferences, session summaries) before searching raw logs. Supports FTS5 + Korean short-token search, project scoping (with global fallback), and list_topics=true to inspect active topic_keys.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional search keywords."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["pattern", "troubleshooting", "preference", "session_summary"],
+                        "description": "Optional curated memory kind filter."
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional project path; matching entries are ranked first."
+                    },
+                    "include_global": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include global (project_path=NULL) entries alongside project_path matches (default: true)."
+                    },
+                    "topic_key": {
+                        "type": "string",
+                        "description": "Optional exact topic_key filter."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "superseded", "archived"],
+                        "default": "active"
+                    },
+                    "list_topics": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Return compact 1-line topic index (id, kind, topic_key, title) without incrementing recall_count."
+                    },
+                    "include_details": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include full details field in compact output (default: false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 20
+                    },
+                    "response_format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact"
                     }
                 }
             }
@@ -670,6 +783,93 @@ fn execute_tool(
                 Ok((String::new(), payload))
             }
         }
+        TOOL_REMEMBER => {
+            let t0 = Instant::now();
+            let kind = opt_str(args, "kind")
+                .ok_or_else(|| anyhow!("missing required string argument 'kind'"))?
+                .parse::<CuratedMemoryKind>()?;
+            let title = opt_str(args, "title")
+                .ok_or_else(|| anyhow!("missing required string argument 'title'"))?;
+            let summary = opt_str(args, "summary")
+                .ok_or_else(|| anyhow!("missing required string argument 'summary'"))?;
+            let tags = opt_str_vec(args, "tags")?;
+            let source_event_ids = opt_i64_vec(args, "source_event_ids")?;
+
+            let input = CuratedMemoryInput {
+                kind,
+                project_path: opt_str(args, "project_path"),
+                topic_key: opt_str(args, "topic_key"),
+                title,
+                summary,
+                details: opt_str(args, "details"),
+                tags,
+                source_session_id: opt_str(args, "source_session_id"),
+                source_event_ids,
+            };
+            let result = storage.remember_memory(&input)?;
+            if cfg.usage_metrics {
+                let caller = caller_agent_name();
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_other_usage(&caller, TOOL_REMEMBER, 1, elapsed_ms);
+            }
+            if render_compact {
+                Ok((format_remember_compact(&result, &sync_status), Value::Null))
+            } else {
+                Ok((
+                    String::new(),
+                    json!({
+                        "memory": result,
+                        "sync": sync_status,
+                    }),
+                ))
+            }
+        }
+        TOOL_RECALL => {
+            let t0 = Instant::now();
+            let kind = opt_str(args, "kind")
+                .map(|s| s.parse::<CuratedMemoryKind>())
+                .transpose()?;
+            let status = opt_str(args, "status")
+                .map(|s| s.parse::<CuratedMemoryStatus>())
+                .transpose()?;
+            let list_topics = opt_bool(args, "list_topics", false)?;
+            let include_details = opt_bool(args, "include_details", false)?;
+            let include_global = opt_bool(args, "include_global", true)?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+
+            let q = RecallQuery {
+                query: opt_str(args, "query"),
+                kind,
+                project_path: opt_str(args, "project_path"),
+                include_global,
+                topic_key: opt_str(args, "topic_key"),
+                status,
+                list_topics,
+                record_recall: !list_topics,
+                limit,
+            };
+            let records = storage.recall_memories(&q)?;
+            if cfg.usage_metrics {
+                let caller = caller_agent_name();
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_other_usage(&caller, TOOL_RECALL, records.len(), elapsed_ms);
+            }
+            if render_compact {
+                Ok((
+                    format_recall_compact(&records, list_topics, include_details, &sync_status),
+                    Value::Null,
+                ))
+            } else {
+                Ok((
+                    String::new(),
+                    json!({
+                        "memories": records,
+                        "count": records.len(),
+                        "sync": sync_status,
+                    }),
+                ))
+            }
+        }
         other => Err(anyhow!("unknown tool '{}'", other)),
     }
 }
@@ -739,6 +939,43 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn opt_str_vec(args: &Value, key: &str) -> Result<Vec<String>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("'{}' elements must be strings", key))?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(anyhow!("invalid array argument '{}'", key)),
+    }
+}
+
+fn opt_i64_vec(args: &Value, key: &str) -> Result<Vec<i64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("'{}' elements must be integers", key))?;
+                out.push(n);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(anyhow!("invalid array argument '{}'", key)),
+    }
 }
 
 fn sync_meta(report: &crate::domain::SyncReport) -> Value {

@@ -3,8 +3,9 @@ use agent_memory::decision::{
     curate_pending_best_effort, resolve_curation_model_dir, CurationClassifier,
 };
 use agent_memory::domain::{
-    CurationKind, EventType, Role, SearchQuery, SessionKind, SortOrder, CLI_TOOL_CONTEXT,
-    CLI_TOOL_DETAIL, CLI_TOOL_SEARCH, CLI_TOOL_SESSIONS,
+    CuratedMemoryInput, CuratedMemoryKind, CuratedMemoryStatus, CurationKind, EventType,
+    RecallQuery, Role, SearchQuery, SessionKind, SortOrder, CLI_TOOL_CONTEXT, CLI_TOOL_DETAIL,
+    CLI_TOOL_RECALL, CLI_TOOL_REMEMBER, CLI_TOOL_SEARCH, CLI_TOOL_SESSIONS,
 };
 use agent_memory::ingest;
 use agent_memory::ingest::antigravity::read_raw_content_at_offset_or_line;
@@ -231,6 +232,74 @@ enum Commands {
         /// Optional reason recorded when excluding
         #[arg(long)]
         reason: Option<String>,
+    },
+
+    /// Save a curated memory (pattern, troubleshooting, preference, or session_summary)
+    Remember {
+        #[arg(long, value_parser = ["pattern", "troubleshooting", "preference", "session_summary"])]
+        kind: String,
+
+        #[arg(long)]
+        title: String,
+
+        #[arg(long)]
+        summary: String,
+
+        #[arg(long)]
+        details: Option<String>,
+
+        #[arg(long)]
+        project: Option<String>,
+
+        #[arg(long)]
+        topic_key: Option<String>,
+
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+
+        #[arg(long)]
+        session_id: Option<String>,
+
+        #[arg(long = "event-id")]
+        event_ids: Vec<i64>,
+    },
+
+    /// Recall curated memories (patterns, troubleshooting, preferences, session summaries)
+    Recall {
+        query: Option<String>,
+
+        #[arg(long, value_parser = ["pattern", "troubleshooting", "preference", "session_summary"])]
+        kind: Option<String>,
+
+        #[arg(long)]
+        project: Option<String>,
+
+        #[arg(long)]
+        no_global: bool,
+
+        #[arg(long)]
+        topic_key: Option<String>,
+
+        #[arg(long, value_parser = ["active", "superseded", "archived"])]
+        status: Option<String>,
+
+        #[arg(long)]
+        list_topics: bool,
+
+        #[arg(long)]
+        details: bool,
+
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+    },
+
+    /// List user sessions that do not yet have an active session_summary
+    Unsummarized {
+        #[arg(long, default_value_t = 10)]
+        min_messages: usize,
+
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
     },
 }
 
@@ -820,6 +889,140 @@ fn main() -> Result<()> {
                     ""
                 }
             );
+            Ok(())
+        }
+        Commands::Remember {
+            kind,
+            title,
+            summary,
+            details,
+            project,
+            topic_key,
+            tags,
+            session_id,
+            event_ids,
+        } => {
+            let mut storage = Storage::open(&cfg.db_path)?;
+            let t0 = Instant::now();
+            let result = storage.remember_memory(&CuratedMemoryInput {
+                kind: kind.parse::<CuratedMemoryKind>()?,
+                project_path: project,
+                topic_key,
+                title,
+                summary,
+                details,
+                tags,
+                source_session_id: session_id,
+                source_event_ids: event_ids,
+            })?;
+            if cfg.usage_metrics {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_other_usage("cli", CLI_TOOL_REMEMBER, 1, elapsed_ms);
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let key_tag = result
+                    .topic_key
+                    .as_deref()
+                    .map(|k| format!(" key={}", k))
+                    .unwrap_or_default();
+                let sup_tag = result
+                    .superseded_id
+                    .map(|id| format!(" (superseded id={})", id))
+                    .unwrap_or_default();
+                println!(
+                    "Saved curated memory id={} [{}]{}{}",
+                    result.id, result.kind, key_tag, sup_tag
+                );
+            }
+            Ok(())
+        }
+        Commands::Recall {
+            query,
+            kind,
+            project,
+            no_global,
+            topic_key,
+            status,
+            list_topics,
+            details,
+            limit,
+        } => {
+            let storage = Storage::open(&cfg.db_path)?;
+            let t0 = Instant::now();
+            let records = storage.recall_memories(&RecallQuery {
+                query,
+                kind: kind.map(|s| s.parse::<CuratedMemoryKind>()).transpose()?,
+                project_path: project,
+                include_global: !no_global,
+                topic_key,
+                status: status
+                    .map(|s| s.parse::<CuratedMemoryStatus>())
+                    .transpose()?,
+                list_topics,
+                record_recall: !list_topics,
+                limit,
+            })?;
+            if cfg.usage_metrics {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ =
+                    storage.record_other_usage("cli", CLI_TOOL_RECALL, records.len(), elapsed_ms);
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            } else if records.is_empty() {
+                println!("No curated memories found.");
+            } else {
+                for r in &records {
+                    let proj_tag = r.project_path.as_deref().unwrap_or("global");
+                    let key_tag = r
+                        .topic_key
+                        .as_deref()
+                        .map(|k| format!(" key={}", k))
+                        .unwrap_or_default();
+                    println!(
+                        "- id={} [{}] ({}){} | {}",
+                        r.id, r.kind, proj_tag, key_tag, r.title
+                    );
+                    if !list_topics {
+                        println!("  {}", r.summary);
+                        if details {
+                            if let Some(ref d) = r.details {
+                                println!("  details: {}", d);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        Commands::Unsummarized {
+            min_messages,
+            limit,
+        } => {
+            let storage = Storage::open(&cfg.db_path)?;
+            let sessions = storage.list_unsummarized_sessions(min_messages, limit)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&sessions)?);
+            } else if sessions.is_empty() {
+                println!(
+                    "No unsummarized user sessions with >= {} messages.",
+                    min_messages
+                );
+            } else {
+                for s in &sessions {
+                    let proj = s.project_path.as_deref().unwrap_or("(none)");
+                    let title = s.title.as_deref().unwrap_or("(untitled)");
+                    println!(
+                        "- {} | msgs={} | {} | {}",
+                        short_id(&s.session_id),
+                        s.message_count,
+                        proj,
+                        title
+                    );
+                }
+            }
             Ok(())
         }
     }

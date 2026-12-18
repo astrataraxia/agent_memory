@@ -370,6 +370,7 @@
     <button class="tab active" data-tab="overview" type="button">Overview</button>
     <button class="tab" data-tab="usage" type="button">Usage &amp; Search <span class="count" id="cnt-usage">0</span></button>
     <button class="tab" data-tab="curated" type="button">Curated Memory <span class="count" id="cnt-curated">0</span></button>
+    <button class="tab" data-tab="knowledge" type="button">Knowledge <span class="count" id="cnt-knowledge">0</span></button>
     <button class="tab" data-tab="sessions" type="button">Sessions <span class="count" id="cnt-sessions">0</span></button>
   </nav>
 
@@ -446,6 +447,21 @@
         </label>
       </div>
       <div class="curated-list" id="curated-list"></div>
+    </div>
+  </section>
+
+  <!-- KNOWLEDGE (curated_memories) -->
+  <section class="panel" id="panel-knowledge">
+    <div class="card">
+      <div class="controls">
+        <div class="chip-group" id="knowledge-chips"></div>
+        <input class="input" id="knowledge-search" type="search" placeholder="Filter title, summary, topic_key, tags, project..." />
+        <select id="knowledge-status">
+          <option value="active">Active only</option>
+          <option value="all">Active + Superseded</option>
+        </select>
+      </div>
+      <div class="curated-list" id="knowledge-list"></div>
     </div>
   </section>
 
@@ -549,7 +565,15 @@
     }
   }
   function kindBadge(kind) {
-    const map = { decision: "b-decision", preference: "b-preference", resolution: "b-resolution", noise: "b-noise" };
+    const map = {
+      decision: "b-decision",
+      preference: "b-preference",
+      resolution: "b-resolution",
+      noise: "b-noise",
+      pattern: "b-decision",
+      troubleshooting: "b-resolution",
+      session_summary: "b-noise",
+    };
     return el("span", { class: "badge " + (map[kind] || "b-noise"), text: kind });
   }
   function renderBarList(container, items, colorVar) {
@@ -628,6 +652,7 @@
 
   $("cnt-usage").textContent = fmtNum(u.total_calls);
   $("cnt-curated").textContent = fmtNum(DATA.curated_items.length);
+  $("cnt-knowledge").textContent = fmtNum((DATA.curated_memories || []).filter((m) => m.status === "active").length);
   $("cnt-sessions").textContent = fmtNum(DATA.sessions.length);
 
   // Tabs
@@ -885,6 +910,85 @@
     }
   }
   renderCurated();
+
+  // Knowledge (curated_memories) tab
+  let activeKnowKind = "all";
+  const knowCounts = DATA.curated_memory_counts || {};
+  const knowAllCount = (DATA.curated_memories || []).filter((m) => m.status === "active").length;
+  const knowChipDefs = [
+    { key: "all", label: "All Active (" + fmtNum(knowAllCount) + ")" },
+    { key: "pattern", label: "pattern (" + fmtNum(knowCounts.pattern || 0) + ")" },
+    { key: "troubleshooting", label: "troubleshooting (" + fmtNum(knowCounts.troubleshooting || 0) + ")" },
+    { key: "preference", label: "preference (" + fmtNum(knowCounts.preference || 0) + ")" },
+    { key: "session_summary", label: "session_summary (" + fmtNum(knowCounts.session_summary || 0) + ")" },
+  ];
+  const knowChipBox = $("knowledge-chips");
+  knowChipDefs.forEach((c) => {
+    const btn = el("button", {
+      class: "chip" + (c.key === activeKnowKind ? " active" : ""),
+      type: "button",
+      text: c.label,
+      onclick: () => {
+        activeKnowKind = c.key;
+        knowChipBox.querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
+        btn.classList.add("active");
+        renderKnowledge();
+      },
+    });
+    knowChipBox.appendChild(btn);
+  });
+  $("knowledge-search").addEventListener("input", renderKnowledge);
+  $("knowledge-status").addEventListener("change", renderKnowledge);
+
+  function renderKnowledge() {
+    const list = $("knowledge-list");
+    list.innerHTML = "";
+    const q = $("knowledge-search").value.trim().toLowerCase();
+    const st = $("knowledge-status").value;
+    const items = (DATA.curated_memories || []).filter((m) => {
+      if (st === "active" && m.status !== "active") return false;
+      if (activeKnowKind !== "all" && m.kind !== activeKnowKind) return false;
+      if (q) {
+        const hay = [m.title, m.summary, m.details, m.topic_key, m.project_path, (m.tags || []).join(" "), m.kind]
+          .filter(Boolean).join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!items.length) {
+      list.appendChild(el("div", { class: "empty", text: "No distilled memories match the current filter." }));
+      return;
+    }
+    for (const m of items) {
+      const cmd = m.topic_key ? ("agent-memory recall --topic-key " + m.topic_key) : ("agent-memory recall --kind " + m.kind);
+      const bodyParts = [m.title + "\n\n" + m.summary];
+      if (m.details) bodyParts.push("\n\ndetails: " + m.details);
+      if (m.tags && m.tags.length) bodyParts.push("\ntags: " + m.tags.join(", "));
+      if (m.source_event_ids && m.source_event_ids.length) bodyParts.push("\nrefs: events=" + JSON.stringify(m.source_event_ids));
+      list.appendChild(el("div", { class: "curated-item" }, [
+        el("div", { class: "curated-head" }, [
+          el("div", { class: "curated-meta" }, [
+            kindBadge(m.kind),
+            el("span", { class: "mono", text: "#" + m.id }),
+            m.status !== "active" ? el("span", { class: "badge b-noise", text: m.status }) : null,
+            m.topic_key ? el("span", { class: "mono", text: "key=" + m.topic_key }) : null,
+            el("span", { class: "mono", text: m.project_path ? shortPath(m.project_path) : "global", title: m.project_path || "global" }),
+            el("span", { text: "recalls=" + fmtNum(m.recall_count) }),
+            el("span", { class: "mono", text: shortTs(m.updated_at) }),
+          ]),
+          el("button", {
+            class: "btn btn-sm mono",
+            type: "button",
+            text: "Copy recall cmd",
+            title: cmd,
+            onclick: () => copyText(cmd, "Copied: " + cmd),
+          }),
+        ]),
+        el("div", { class: "curated-body", text: bodyParts.join("") }),
+      ]));
+    }
+  }
+  renderKnowledge();
 
   // Sessions tab with interactive filtering
   const projectSet = Array.from(new Set((DATA.sessions || []).map((s) => s.project_path || "(unassigned)"))).sort();

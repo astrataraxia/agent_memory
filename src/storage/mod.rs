@@ -1,3 +1,4 @@
+pub mod curated_memory;
 pub mod curation;
 pub mod query;
 pub mod usage;
@@ -10,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 pub struct Storage {
     conn: Connection,
@@ -321,6 +322,69 @@ fn migrate(conn: &Connection) -> Result<()> {
             ",
         )
         .context("failed to execute v3 event_curation schema migration")?;
+        conn.execute("PRAGMA user_version = 3", [])?;
+    }
+
+    if version < 4 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS curated_memories (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind              TEXT NOT NULL,
+                project_path      TEXT,
+                topic_key         TEXT,
+                title             TEXT NOT NULL,
+                summary           TEXT NOT NULL,
+                details           TEXT,
+                tags              TEXT NOT NULL DEFAULT '[]',
+                source_session_id TEXT,
+                source_event_ids  TEXT NOT NULL DEFAULT '[]',
+                status            TEXT NOT NULL DEFAULT 'active',
+                superseded_by     INTEGER REFERENCES curated_memories(id) ON DELETE SET NULL,
+                recall_count      INTEGER NOT NULL DEFAULT 0,
+                last_recalled_at  TEXT,
+                created_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_curated_memories_status_kind
+                ON curated_memories(status, kind, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_curated_memories_topic
+                ON curated_memories(topic_key, status);
+            CREATE INDEX IF NOT EXISTS idx_curated_memories_project
+                ON curated_memories(project_path, status, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_curated_memories_session
+                ON curated_memories(source_session_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS curated_memories_fts USING fts5(
+                title,
+                summary,
+                details,
+                tags,
+                content='curated_memories',
+                content_rowid='id',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS curated_memories_ai AFTER INSERT ON curated_memories BEGIN
+                INSERT INTO curated_memories_fts(rowid, title, summary, details, tags)
+                VALUES (new.id, new.title, new.summary, COALESCE(new.details, ''), new.tags);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS curated_memories_ad AFTER DELETE ON curated_memories BEGIN
+                INSERT INTO curated_memories_fts(curated_memories_fts, rowid, title, summary, details, tags)
+                VALUES ('delete', old.id, old.title, old.summary, COALESCE(old.details, ''), old.tags);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS curated_memories_au AFTER UPDATE OF title, summary, details, tags ON curated_memories BEGIN
+                INSERT INTO curated_memories_fts(curated_memories_fts, rowid, title, summary, details, tags)
+                VALUES ('delete', old.id, old.title, old.summary, COALESCE(old.details, ''), old.tags);
+                INSERT INTO curated_memories_fts(rowid, title, summary, details, tags)
+                VALUES (new.id, new.title, new.summary, COALESCE(new.details, ''), new.tags);
+            END;
+            ",
+        )
+        .context("failed to execute v4 curated_memories schema migration")?;
         conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])?;
     }
 

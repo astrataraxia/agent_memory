@@ -1,4 +1,7 @@
-use crate::domain::{CurationKind, DbStats, UsageSummary, CLI_TOOL_SEARCH, TOOL_SEARCH_MEMORY};
+use crate::domain::{
+    CuratedMemoryKind, CuratedMemoryRecord, CuratedMemoryStatus, CurationKind, DbStats,
+    RecallQuery, UsageSummary, CLI_TOOL_SEARCH, TOOL_SEARCH_MEMORY,
+};
 use crate::storage::usage::parse_since_seconds;
 use crate::storage::Storage;
 use anyhow::Result;
@@ -130,6 +133,8 @@ pub struct ReportData {
     pub zero_result_queries: Vec<ZeroResultQueryRow>,
     pub recent_usage: Vec<RecentUsageRow>,
     pub curated_items: Vec<CuratedItemRow>,
+    pub curated_memory_counts: BTreeMap<String, i64>,
+    pub curated_memories: Vec<CuratedMemoryRecord>,
     pub sessions: Vec<SessionReportRow>,
 }
 
@@ -172,6 +177,7 @@ pub fn build_report(storage: &Storage, opts: &ReportOptions) -> Result<ReportDat
     let zero_result_queries = query_zero_result_queries(storage, since_secs, opts.query_limit)?;
     let recent_usage = query_recent_usage(storage, since_secs, opts.query_limit)?;
     let curated_items = query_curated_items(storage, opts.curated_limit)?;
+    let (curated_memory_counts, curated_memories) = query_curated_memories_report(storage)?;
     let sessions = query_sessions(storage, opts.session_limit, opts.include_subagents)?;
 
     Ok(ReportData {
@@ -188,6 +194,8 @@ pub fn build_report(storage: &Storage, opts: &ReportOptions) -> Result<ReportDat
         zero_result_queries,
         recent_usage,
         curated_items,
+        curated_memory_counts,
+        curated_memories,
         sessions,
     })
 }
@@ -516,6 +524,38 @@ fn query_sessions(
     Ok(rows)
 }
 
+fn query_curated_memories_report(
+    storage: &Storage,
+) -> Result<(BTreeMap<String, i64>, Vec<CuratedMemoryRecord>)> {
+    let mut counts = BTreeMap::new();
+    for kind in CuratedMemoryKind::ALL {
+        counts.insert(kind.as_str().to_string(), 0);
+    }
+
+    let mut records = storage.recall_memories(&RecallQuery {
+        status: Some(CuratedMemoryStatus::Active),
+        include_global: true,
+        record_recall: false,
+        limit: 100,
+        ..Default::default()
+    })?;
+
+    for rec in &records {
+        *counts.entry(rec.kind.as_str().to_string()).or_insert(0) += 1;
+    }
+
+    let superseded = storage.recall_memories(&RecallQuery {
+        status: Some(CuratedMemoryStatus::Superseded),
+        include_global: true,
+        record_recall: false,
+        limit: 50,
+        ..Default::default()
+    })?;
+    records.extend(superseded);
+
+    Ok((counts, records))
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     let mut iter = s.chars();
     let taken: String = iter.by_ref().take(max_chars).collect();
@@ -584,11 +624,27 @@ mod tests {
             .record_search_usage("antigravity", TOOL_SEARCH_MEMORY, "uv", &[], false, 12)
             .unwrap();
 
+        storage
+            .remember_memory(&crate::domain::CuratedMemoryInput {
+                kind: CuratedMemoryKind::Pattern,
+                project_path: Some("/repo/agent_memory".into()),
+                topic_key: Some("workflow/uv".into()),
+                title: "Use uv for Python".into(),
+                summary: "Standardize on uv for Python tooling".into(),
+                details: None,
+                tags: vec!["python".into()],
+                source_session_id: Some("sess-rpt-1".into()),
+                source_event_ids: vec![event_id],
+            })
+            .unwrap();
+
         let data = build_report(&storage, &ReportOptions::default()).unwrap();
         assert_eq!(data.stats.session_count, 1);
         assert_eq!(data.stats.event_count, 1);
         assert_eq!(data.curation_counts.get("preference"), Some(&1));
         assert_eq!(data.curated_items.len(), 1);
+        assert_eq!(data.curated_memory_counts.get("pattern"), Some(&1));
+        assert_eq!(data.curated_memories.len(), 1);
         assert_eq!(data.zero_result_queries.len(), 1);
         assert_eq!(data.zero_result_queries[0].query, "uv");
         assert_eq!(data.sessions.len(), 1);

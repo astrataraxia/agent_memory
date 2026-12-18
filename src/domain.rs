@@ -162,10 +162,104 @@ pub const TOOL_SEARCH_MEMORY: &str = "search_memory";
 pub const TOOL_GET_SESSION_CONTEXT: &str = "get_session_context";
 pub const TOOL_GET_EVENT_DETAIL: &str = "get_event_detail";
 pub const TOOL_LIST_RECENT_SESSIONS: &str = "list_recent_sessions";
+pub const TOOL_REMEMBER: &str = "remember";
+pub const TOOL_RECALL: &str = "recall";
 pub const CLI_TOOL_SEARCH: &str = "cli_search";
 pub const CLI_TOOL_CONTEXT: &str = "cli_context";
 pub const CLI_TOOL_DETAIL: &str = "cli_detail";
 pub const CLI_TOOL_SESSIONS: &str = "cli_sessions";
+pub const CLI_TOOL_REMEMBER: &str = "cli_remember";
+pub const CLI_TOOL_RECALL: &str = "cli_recall";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CuratedMemoryKind {
+    Pattern,
+    Troubleshooting,
+    Preference,
+    SessionSummary,
+}
+
+impl CuratedMemoryKind {
+    pub const ALL: [Self; 4] = [
+        Self::Pattern,
+        Self::Troubleshooting,
+        Self::Preference,
+        Self::SessionSummary,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pattern => "pattern",
+            Self::Troubleshooting => "troubleshooting",
+            Self::Preference => "preference",
+            Self::SessionSummary => "session_summary",
+        }
+    }
+}
+
+impl FromStr for CuratedMemoryKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pattern" => Ok(Self::Pattern),
+            "troubleshooting" => Ok(Self::Troubleshooting),
+            "preference" => Ok(Self::Preference),
+            "session_summary" => Ok(Self::SessionSummary),
+            other => Err(anyhow!(
+                "invalid curated memory kind '{}'; expected one of: pattern, troubleshooting, preference, session_summary",
+                other
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for CuratedMemoryKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CuratedMemoryStatus {
+    Active,
+    Superseded,
+    Archived,
+}
+
+impl CuratedMemoryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+impl FromStr for CuratedMemoryStatus {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" => Ok(Self::Active),
+            "superseded" => Ok(Self::Superseded),
+            "archived" => Ok(Self::Archived),
+            other => Err(anyhow!(
+                "invalid curated memory status '{}'; expected one of: active, superseded, archived",
+                other
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for CuratedMemoryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -444,4 +538,68 @@ pub struct UsageSummary {
     pub avg_latency_ms: f64,
     pub calls_by_tool: Vec<ToolUsageCount>,
     pub calls_by_agent: Vec<AgentUsageCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratedMemoryInput {
+    pub kind: CuratedMemoryKind,
+    pub project_path: Option<String>,
+    pub topic_key: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub details: Option<String>,
+    pub tags: Vec<String>,
+    pub source_session_id: Option<String>,
+    pub source_event_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratedMemoryRecord {
+    pub id: i64,
+    pub kind: CuratedMemoryKind,
+    pub project_path: Option<String>,
+    pub topic_key: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub details: Option<String>,
+    pub tags: Vec<String>,
+    pub source_session_id: Option<String>,
+    pub source_event_ids: Vec<i64>,
+    pub status: CuratedMemoryStatus,
+    pub superseded_by: Option<i64>,
+    pub recall_count: i64,
+    pub last_recalled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RememberResult {
+    pub id: i64,
+    pub kind: CuratedMemoryKind,
+    pub topic_key: Option<String>,
+    pub superseded_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecallQuery {
+    pub query: Option<String>,
+    pub kind: Option<CuratedMemoryKind>,
+    pub project_path: Option<String>,
+    pub include_global: bool,
+    pub topic_key: Option<String>,
+    pub status: Option<CuratedMemoryStatus>,
+    pub list_topics: bool,
+    pub record_recall: bool,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsummarizedSession {
+    pub session_id: String,
+    pub source_agent: String,
+    pub project_path: Option<String>,
+    pub title: Option<String>,
+    pub message_count: i64,
+    pub updated_at: String,
 }

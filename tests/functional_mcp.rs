@@ -310,7 +310,7 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
     assert_eq!(lines[1]["id"], 1);
     assert_eq!(lines[1]["result"]["serverInfo"]["name"], "agent-memory");
     assert_eq!(lines[2]["id"], 2);
-    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 6);
     assert_eq!(lines[3]["id"], 3);
     assert_eq!(lines[3]["result"]["isError"], false);
     let text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
@@ -804,4 +804,115 @@ fn mcp_adversarial_queries_prompt_injection_and_weird_arg_types() {
         .as_str()
         .unwrap()
         .contains("invalid boolean argument 'include_subagents'"));
+}
+
+#[test]
+fn mcp_remember_and_recall_lifecycle() {
+    let env = FixtureEnv::new();
+    let mut storage = env.open_storage();
+
+    // 1. Save initial troubleshooting entry
+    let r1 = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "remember",
+                "arguments": {
+                    "kind": "troubleshooting",
+                    "topic_key": "infra/nfs-mount",
+                    "title": "NFS 마운트 실패 점검",
+                    "summary": "서버 exports IP 확인",
+                    "tags": ["nfs"],
+                    "source_event_ids": [10]
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+    assert!(r1["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Saved curated memory"));
+
+    // 2. Supersede with updated entry on same topic_key
+    let r2 = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "remember",
+                "arguments": {
+                    "kind": "troubleshooting",
+                    "topic_key": "infra/nfs-mount",
+                    "title": "NFS 마운트 실패 점검 (fstab 포함)",
+                    "summary": "fstab의 fatal_neterrors=all 제거 및 exports IP 확인",
+                    "details": "sudo mount -a",
+                    "tags": ["nfs", "fstab"],
+                    "source_event_ids": [10, 20]
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(r2["result"]["isError"], false);
+    assert!(r2["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("superseded id="));
+
+    // 3. list_topics=true shows only the active entry without incrementing recall_count
+    let topics = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "recall",
+                "arguments": {
+                    "list_topics": true,
+                    "response_format": "json"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(topics["result"]["isError"], false);
+    let topics_payload: Value =
+        serde_json::from_str(topics["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(topics_payload["count"], 1);
+    assert_eq!(topics_payload["memories"][0]["recall_count"], 0);
+
+    // 4. recall with query increments recall_count and returns compact summary
+    let rec = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "recall",
+                "arguments": {
+                    "query": "fstab",
+                    "include_details": true
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(rec["result"]["isError"], false);
+    let rec_text = rec["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(rec_text.contains("NFS 마운트 실패 점검 (fstab 포함)"));
+    assert!(rec_text.contains("sudo mount -a"));
+    assert!(rec_text.contains("recalls=1"));
 }
