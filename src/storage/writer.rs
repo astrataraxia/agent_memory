@@ -2,6 +2,7 @@ use crate::domain::{EventInput, SessionRecord};
 use crate::storage::{unix_now_string, Storage};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
 pub struct CursorRecord {
@@ -67,11 +68,55 @@ impl Storage {
         events: &[EventInput],
         cursor: Option<&CursorRecord>,
     ) -> Result<BatchWriteResult> {
+        self.write_batch_internal(session, events, cursor, false, false)
+    }
+
+    /// Atomically replaces a session's indexed events and metadata for store-backed
+    /// adapters (e.g. OpenCode) whose rows can be mutated or removed in place.
+    /// Updates existing matching `external_id`s, inserts new ones, and prunes any
+    /// orphaned events belonging to the session that are no longer present.
+    pub fn replace_session_events(
+        &mut self,
+        session: &SessionRecord,
+        events: &[EventInput],
+        cursor: &CursorRecord,
+    ) -> Result<BatchWriteResult> {
+        self.write_batch_internal(Some(session), events, Some(cursor), true, true)
+    }
+
+    /// Writes a batch, updating existing events when their `external_id` matches.
+    pub fn write_batch_replace(
+        &mut self,
+        session: Option<&SessionRecord>,
+        events: &[EventInput],
+        cursor: Option<&CursorRecord>,
+    ) -> Result<BatchWriteResult> {
+        self.write_batch_internal(session, events, cursor, true, false)
+    }
+
+    fn write_batch_internal(
+        &mut self,
+        session: Option<&SessionRecord>,
+        events: &[EventInput],
+        cursor: Option<&CursorRecord>,
+        replace_existing: bool,
+        prune_missing_session_events: bool,
+    ) -> Result<BatchWriteResult> {
         let tx = self.conn_mut().transaction()?;
         let mut result = BatchWriteResult::default();
 
         if let Some(sess) = session {
-            tx.execute(
+            let sess_sql = if replace_existing {
+                "INSERT INTO sessions (session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at)
+                 VALUES (?1, ?2, COALESCE(?3, 'user'), ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     session_kind = CASE WHEN ?3 IS NOT NULL THEN ?3 ELSE sessions.session_kind END,
+                     parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+                     project_path = COALESCE(excluded.project_path, sessions.project_path),
+                     title = COALESCE(excluded.title, sessions.title),
+                     started_at = CASE WHEN excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
+                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END"
+            } else {
                 "INSERT INTO sessions (session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at)
                  VALUES (?1, ?2, COALESCE(?3, 'user'), ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(session_id) DO UPDATE SET
@@ -80,7 +125,10 @@ impl Storage {
                      project_path = COALESCE(sessions.project_path, excluded.project_path),
                      title = COALESCE(sessions.title, excluded.title),
                      started_at = CASE WHEN excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
-                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END",
+                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END"
+            };
+            tx.execute(
+                sess_sql,
                 params![
                     sess.session_id,
                     sess.source_agent,
@@ -94,14 +142,68 @@ impl Storage {
             )?;
         }
 
+        if prune_missing_session_events {
+            if let Some(sess) = session {
+                let keep_ids: HashSet<&str> =
+                    events.iter().map(|ev| ev.external_id.as_str()).collect();
+                let existing: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT id, external_id FROM events WHERE session_id = ?1",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![sess.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
+                };
+                let mut del_stmt = tx.prepare_cached("DELETE FROM events WHERE id = ?1")?;
+                for (id, ext_id) in existing {
+                    if !keep_ids.contains(ext_id.as_str()) {
+                        del_stmt.execute(params![id])?;
+                    }
+                }
+            }
+        }
+
         if !events.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let sql = if replace_existing {
+                "INSERT INTO events (
+                    session_id, external_id, seq, timestamp, role, event_type,
+                    tool_name, content, content_size, truncated, source_file,
+                    source_line, source_byte_offset, metadata_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(external_id) DO UPDATE SET
+                    seq = excluded.seq,
+                    timestamp = excluded.timestamp,
+                    role = excluded.role,
+                    event_type = excluded.event_type,
+                    tool_name = excluded.tool_name,
+                    content = excluded.content,
+                    content_size = excluded.content_size,
+                    truncated = excluded.truncated,
+                    source_file = excluded.source_file,
+                    source_line = excluded.source_line,
+                    source_byte_offset = excluded.source_byte_offset,
+                    metadata_json = excluded.metadata_json
+                 WHERE events.seq IS NOT excluded.seq
+                    OR events.timestamp IS NOT excluded.timestamp
+                    OR events.role IS NOT excluded.role
+                    OR events.event_type IS NOT excluded.event_type
+                    OR events.tool_name IS NOT excluded.tool_name
+                    OR events.content IS NOT excluded.content
+                    OR events.content_size IS NOT excluded.content_size
+                    OR events.truncated IS NOT excluded.truncated
+                    OR events.source_file IS NOT excluded.source_file
+                    OR events.source_line IS NOT excluded.source_line
+                    OR events.source_byte_offset IS NOT excluded.source_byte_offset
+                    OR events.metadata_json IS NOT excluded.metadata_json"
+            } else {
                 "INSERT OR IGNORE INTO events (
                     session_id, external_id, seq, timestamp, role, event_type,
                     tool_name, content, content_size, truncated, source_file,
                     source_line, source_byte_offset, metadata_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            )?;
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+            };
+            let mut stmt = tx.prepare_cached(sql)?;
 
             for ev in events {
                 let changed = stmt.execute(params![

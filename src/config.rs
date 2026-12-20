@@ -13,6 +13,7 @@ pub const DEFAULT_AUTO_CURATE_LIMIT: usize = 50;
 struct FileConfig {
     db_path: Option<PathBuf>,
     antigravity_home: Option<PathBuf>,
+    opencode_home: Option<PathBuf>,
     max_tool_result_bytes: Option<usize>,
     lazy_sync_budget_ms: Option<u64>,
     redact_secrets: Option<bool>,
@@ -27,6 +28,7 @@ struct FileConfig {
 pub struct Config {
     pub db_path: PathBuf,
     pub antigravity_home: PathBuf,
+    pub opencode_home: PathBuf,
     pub max_tool_result_bytes: usize,
     pub lazy_sync_budget_ms: u64,
     pub redact_secrets: bool,
@@ -42,12 +44,38 @@ impl Config {
         db_override: Option<PathBuf>,
         antigravity_override: Option<PathBuf>,
     ) -> Result<Self> {
-        Self::load_with_env(db_override, antigravity_override, |key| env::var(key).ok())
+        Self::load_with_opencode(db_override, antigravity_override, None)
     }
 
+    pub fn load_with_opencode(
+        db_override: Option<PathBuf>,
+        antigravity_override: Option<PathBuf>,
+        opencode_override: Option<PathBuf>,
+    ) -> Result<Self> {
+        Self::load_with_env_and_opencode(
+            db_override,
+            antigravity_override,
+            opencode_override,
+            |key| env::var(key).ok(),
+        )
+    }
+
+    #[cfg(test)]
     fn load_with_env<F>(
         db_override: Option<PathBuf>,
         antigravity_override: Option<PathBuf>,
+        get_env: F,
+    ) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::load_with_env_and_opencode(db_override, antigravity_override, None, get_env)
+    }
+
+    fn load_with_env_and_opencode<F>(
+        db_override: Option<PathBuf>,
+        antigravity_override: Option<PathBuf>,
+        opencode_override: Option<PathBuf>,
         get_env: F,
     ) -> Result<Self>
     where
@@ -70,6 +98,11 @@ impl Config {
             .or_else(|| get_env("ANTIGRAVITY_HOME").map(PathBuf::from))
             .or(file_cfg.antigravity_home)
             .unwrap_or_else(default_antigravity_home);
+
+        let opencode_home = opencode_override
+            .or_else(|| get_env("OPENCODE_HOME").map(PathBuf::from))
+            .or(file_cfg.opencode_home)
+            .unwrap_or_else(default_opencode_home);
 
         let max_tool_result_bytes = get_env("AGENT_MEMORY_MAX_TOOL_BYTES")
             .and_then(|v| v.parse::<usize>().ok())
@@ -115,6 +148,7 @@ impl Config {
         Ok(Self {
             db_path,
             antigravity_home,
+            opencode_home,
             max_tool_result_bytes,
             lazy_sync_budget_ms,
             redact_secrets,
@@ -127,9 +161,15 @@ impl Config {
     }
 
     pub fn for_test(db_path: PathBuf, antigravity_home: PathBuf) -> Self {
+        let opencode_home = antigravity_home
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("opencode"))
+            .unwrap_or_else(|| PathBuf::from("__missing_opencode_home__"));
         Self {
             db_path,
             antigravity_home,
+            opencode_home,
             max_tool_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
             lazy_sync_budget_ms: DEFAULT_LAZY_SYNC_BUDGET_MS,
             redact_secrets: true,
@@ -168,6 +208,16 @@ pub fn default_antigravity_home() -> PathBuf {
         home.join(".gemini").join("antigravity")
     } else {
         PathBuf::from(".gemini").join("antigravity")
+    }
+}
+
+pub fn default_opencode_home() -> PathBuf {
+    if let Some(data_dir) = dirs::data_local_dir() {
+        data_dir.join("opencode")
+    } else if let Some(home) = dirs::home_dir() {
+        home.join(".local").join("share").join("opencode")
+    } else {
+        PathBuf::from("opencode")
     }
 }
 
@@ -245,6 +295,7 @@ exclude_sessions = ["sess-a", "sess-b"]
             r#"
 db_path = "file_db.sqlite"
 antigravity_home = "file_ag"
+opencode_home = "file_oc"
 max_tool_result_bytes = 2048
 lazy_sync_budget_ms = 2222
 redact_secrets = false
@@ -261,6 +312,7 @@ exclude_sessions = ["s1"]
         let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
         assert_eq!(c1.db_path, PathBuf::from("file_db.sqlite"));
         assert_eq!(c1.antigravity_home, PathBuf::from("file_ag"));
+        assert_eq!(c1.opencode_home, PathBuf::from("file_oc"));
         assert_eq!(c1.max_tool_result_bytes, 2048);
         assert_eq!(c1.lazy_sync_budget_ms, 2222);
         assert!(!c1.redact_secrets);
@@ -271,6 +323,7 @@ exclude_sessions = ["s1"]
             ("AGENT_MEMORY_CONFIG", cfg_path.clone()),
             ("AGENT_MEMORY_DB", "env_db.sqlite".into()),
             ("ANTIGRAVITY_HOME", "env_ag".into()),
+            ("OPENCODE_HOME", "env_oc".into()),
             ("AGENT_MEMORY_MAX_TOOL_BYTES", "not_a_num".into()),
             ("AGENT_MEMORY_SYNC_BUDGET_MS", "4500".into()),
             ("AGENT_MEMORY_REDACT_SECRETS", "true".into()),
@@ -278,6 +331,7 @@ exclude_sessions = ["s1"]
         let c2 = Config::load_with_env(None, None, |k| env_override.get(k).cloned()).unwrap();
         assert_eq!(c2.db_path, PathBuf::from("env_db.sqlite"));
         assert_eq!(c2.antigravity_home, PathBuf::from("env_ag"));
+        assert_eq!(c2.opencode_home, PathBuf::from("env_oc"));
         assert_eq!(c2.max_tool_result_bytes, 2048);
         assert_eq!(c2.lazy_sync_budget_ms, 4500);
         assert!(c2.redact_secrets);
@@ -289,14 +343,16 @@ exclude_sessions = ["s1"]
                 ("AGENT_MEMORY_DB", "env_db.sqlite".into()),
                 ("AGENT_MEMORY_REDACT_SECRETS", falsy.into()),
             ]);
-            let c3 = Config::load_with_env(
+            let c3 = Config::load_with_env_and_opencode(
                 Some(PathBuf::from("cli_db.sqlite")),
                 Some(PathBuf::from("cli_ag")),
+                Some(PathBuf::from("cli_oc")),
                 |k| env_falsy.get(k).cloned(),
             )
             .unwrap();
             assert_eq!(c3.db_path, PathBuf::from("cli_db.sqlite"));
             assert_eq!(c3.antigravity_home, PathBuf::from("cli_ag"));
+            assert_eq!(c3.opencode_home, PathBuf::from("cli_oc"));
             assert_eq!(c3.max_tool_result_bytes, DEFAULT_MAX_TOOL_RESULT_BYTES);
             assert_eq!(c3.lazy_sync_budget_ms, DEFAULT_LAZY_SYNC_BUDGET_MS);
             assert!(!c3.redact_secrets, "expected false for '{}'", falsy);
@@ -308,6 +364,7 @@ exclude_sessions = ["s1"]
         let c4 = Config::load_with_env(None, None, |k| env_missing.get(k).cloned()).unwrap();
         assert_eq!(c4.db_path, default_db_path());
         assert_eq!(c4.antigravity_home, default_antigravity_home());
+        assert_eq!(c4.opencode_home, default_opencode_home());
         assert!(c4.redact_secrets);
         assert!(c4.usage_metrics);
     }

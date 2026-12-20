@@ -5,7 +5,6 @@ use crate::domain::{
     TOOL_LIST_RECENT_SESSIONS, TOOL_RECALL, TOOL_REMEMBER, TOOL_SEARCH_MEMORY,
 };
 use crate::ingest;
-use crate::ingest::antigravity::read_raw_content_at_offset_or_line;
 use crate::mcp::format::{
     format_context_compact, format_detail_compact, format_details_batch_compact,
     format_recall_compact, format_remember_compact, format_search_compact, format_sessions_compact,
@@ -147,7 +146,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "source_agent": {
                         "type": "string",
-                        "description": "Optional agent filter (e.g. 'antigravity')."
+                        "description": "Optional agent filter (e.g. 'antigravity', 'opencode')."
                     },
                     "project": {
                         "type": "string",
@@ -319,7 +318,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "source_agent": {
                         "type": "string",
-                        "description": "Optional agent filter (e.g. 'antigravity')."
+                        "description": "Optional agent filter (e.g. 'antigravity', 'opencode')."
                     },
                     "include_subagents": {
                         "type": "boolean",
@@ -669,7 +668,7 @@ fn execute_tool(
                     limit,
                     full,
                     |file, byte_offset, line| {
-                        read_raw_content_at_offset_or_line(file, byte_offset, line, redact)
+                        ingest::read_raw_content_from_source(file, byte_offset, line, redact)
                     },
                 )?;
                 if cfg.usage_metrics {
@@ -708,7 +707,12 @@ fn execute_tool(
                             per_item_limit,
                             full,
                             |file, byte_offset, line| {
-                                read_raw_content_at_offset_or_line(file, byte_offset, line, redact)
+                                ingest::read_raw_content_from_source(
+                                    file,
+                                    byte_offset,
+                                    line,
+                                    redact,
+                                )
                             },
                         )?;
                         found_count += 1;

@@ -8,7 +8,6 @@ use agent_memory::domain::{
     CLI_TOOL_RECALL, CLI_TOOL_REMEMBER, CLI_TOOL_SEARCH, CLI_TOOL_SESSIONS,
 };
 use agent_memory::ingest;
-use agent_memory::ingest::antigravity::read_raw_content_at_offset_or_line;
 use agent_memory::mcp;
 use agent_memory::report::{build_report, render_html, ReportOptions};
 use agent_memory::storage::Storage;
@@ -31,6 +30,10 @@ struct Cli {
     /// Override Antigravity home directory (default: ~/.gemini/antigravity)
     #[arg(long, global = true)]
     antigravity_home: Option<PathBuf>,
+
+    /// Override OpenCode data directory containing opencode.db (default: ~/.local/share/opencode)
+    #[arg(long, global = true)]
+    opencode_home: Option<PathBuf>,
 
     /// Output JSON instead of human-readable text
     #[arg(long, global = true)]
@@ -305,7 +308,7 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = Config::load(cli.db, cli.antigravity_home)?;
+    let cfg = Config::load_with_opencode(cli.db, cli.antigravity_home, cli.opencode_home)?;
 
     match cli.command {
         Commands::Mcp => mcp::run_stdio_server(cfg),
@@ -550,7 +553,7 @@ fn main() -> Result<()> {
                 limit,
                 full,
                 |file, byte_offset, line| {
-                    read_raw_content_at_offset_or_line(file, byte_offset, line, redact)
+                    ingest::read_raw_content_from_source(file, byte_offset, line, redact)
                 },
             )?;
             if cfg.usage_metrics {

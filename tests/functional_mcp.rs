@@ -267,6 +267,8 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
         .arg(&env.db_path)
         .arg("--antigravity-home")
         .arg(&env.ag_home)
+        .arg("--opencode-home")
+        .arg(&env.opencode_home)
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

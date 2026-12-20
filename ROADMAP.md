@@ -15,9 +15,10 @@ Principles
 - Grow `tests/eval_search.rs` with real queries; track hit@k per release.
 
 ## v0.3: Multi-agent ingest
-- Extract a `Source` trait (discover files, parse incrementally, normalize to `Event`); Antigravity becomes one implementation.
+- Extract a `Source` trait (discover files, parse incrementally, normalize to `Event`); Antigravity becomes one implementation, with a store-backed sync hook for database sources (implemented for OpenCode V2 SQLite).
 - Add `agent` (source) column and `--agent` filter on search/sessions/MCP tools; cross-agent search stays the default.
 - Parsers, in order of how stable/documented the log format is:
+  0. OpenCode V2 (`~/.local/share/opencode/opencode.db`) — implemented
   1. Codex CLI (`~/.codex/sessions/**/*.jsonl`)
   2. Claude Code (`~/.claude/projects/**/*.jsonl`)
   3. Gemini CLI

@@ -1,5 +1,6 @@
 pub mod antigravity;
 pub mod normalize;
+pub mod opencode;
 pub mod redact;
 pub mod truncate;
 
@@ -63,6 +64,16 @@ pub struct ParseOutcome {
     pub events: Vec<EventInput>,
 }
 
+#[derive(Debug, Default)]
+pub struct StoreSyncOutcome {
+    pub files_scanned: usize,
+    pub files_synced: usize,
+    pub events_inserted: usize,
+    pub events_skipped: usize,
+    pub remaining_files: usize,
+    pub budget_reached: bool,
+}
+
 pub trait IngestAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn discover_files(&self) -> Vec<DiscoveredFile>;
@@ -73,12 +84,45 @@ pub trait IngestAdapter: Send + Sync {
         raw_line: &str,
         cfg: &Config,
     ) -> Result<ParseOutcome, serde_json::Error>;
+
+    /// Optional direct store-backed sync for harnesses whose logs are stored in
+    /// a database instead of line-delimited transcript files (e.g. OpenCode).
+    fn sync_store(
+        &self,
+        _storage: &mut Storage,
+        _cfg: &Config,
+        _deadline: &SyncDeadline,
+    ) -> Result<Option<StoreSyncOutcome>> {
+        Ok(None)
+    }
 }
 
 pub fn default_adapters(cfg: &Config) -> Vec<Box<dyn IngestAdapter>> {
-    vec![Box::new(antigravity::AntigravityAdapter::new(
-        cfg.antigravity_home.clone(),
-    ))]
+    vec![
+        Box::new(antigravity::AntigravityAdapter::new(
+            cfg.antigravity_home.clone(),
+        )),
+        Box::new(opencode::OpenCodeAdapter::new(cfg.opencode_home.clone())),
+    ]
+}
+
+/// Dispatches full raw-content recovery to the adapter that owns `source_file`.
+pub fn read_raw_content_from_source(
+    source_file: &str,
+    byte_offset: Option<i64>,
+    line_number: Option<i64>,
+    redact: bool,
+) -> Option<String> {
+    if opencode::is_opencode_source(source_file) {
+        opencode::read_raw_content_at_source(source_file, redact)
+    } else {
+        antigravity::read_raw_content_at_offset_or_line(
+            source_file,
+            byte_offset,
+            line_number,
+            redact,
+        )
+    }
 }
 
 pub fn sync_all(
@@ -89,28 +133,38 @@ pub fn sync_all(
 ) -> Result<SyncReport> {
     let started = Instant::now();
     let mut report = SyncReport::default();
-
-    let mut work: Vec<(usize, DiscoveredFile)> = Vec::new();
-    for (idx, adapter) in adapters.iter().enumerate() {
-        for file in adapter.discover_files() {
-            work.push((idx, file));
-        }
-    }
-
-    report.files_scanned = work.len();
-
-    work.sort_by_key(|a| std::cmp::Reverse(a.1.file_mtime_ms));
-
     let deadline = SyncDeadline {
         started,
         budget: time_budget,
     };
 
+    let mut work: Vec<(usize, DiscoveredFile)> = Vec::new();
+    for (idx, adapter) in adapters.iter().enumerate() {
+        if let Some(outcome) = adapter.sync_store(storage, cfg, &deadline)? {
+            report.files_scanned += outcome.files_scanned;
+            report.files_synced += outcome.files_synced;
+            report.events_inserted += outcome.events_inserted;
+            report.events_skipped += outcome.events_skipped;
+            report.remaining_files += outcome.remaining_files;
+            if outcome.budget_reached {
+                report.budget_reached = true;
+            }
+            continue;
+        }
+        for file in adapter.discover_files() {
+            work.push((idx, file));
+        }
+    }
+
+    report.files_scanned += work.len();
+
+    work.sort_by_key(|a| std::cmp::Reverse(a.1.file_mtime_ms));
+
     let total = work.len();
     for (processed_idx, (adapter_idx, file)) in work.into_iter().enumerate() {
         if deadline.expired() {
             report.budget_reached = true;
-            report.remaining_files = total.saturating_sub(processed_idx);
+            report.remaining_files += total.saturating_sub(processed_idx);
             break;
         }
 
@@ -168,7 +222,7 @@ pub fn sync_all(
 
         if file_result.stopped_by_budget {
             report.budget_reached = true;
-            report.remaining_files = total.saturating_sub(processed_idx);
+            report.remaining_files += total.saturating_sub(processed_idx);
             break;
         }
     }
@@ -177,13 +231,13 @@ pub fn sync_all(
     Ok(report)
 }
 
-struct SyncDeadline {
+pub struct SyncDeadline {
     started: Instant,
     budget: Option<Duration>,
 }
 
 impl SyncDeadline {
-    fn expired(&self) -> bool {
+    pub fn expired(&self) -> bool {
         self.budget.is_some_and(|b| self.started.elapsed() >= b)
     }
 }

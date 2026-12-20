@@ -11,6 +11,8 @@ fn run_cli(env: &FixtureEnv, args: &[&str]) -> (bool, String, String) {
         .arg(&env.db_path)
         .arg("--antigravity-home")
         .arg(&env.ag_home)
+        .arg("--opencode-home")
+        .arg(&env.opencode_home)
         .args(args)
         .output()
         .unwrap();
@@ -244,6 +246,8 @@ fn cli_usage_records_search_context_and_respects_opt_out() {
         .arg(&env.db_path)
         .arg("--antigravity-home")
         .arg(&env.ag_home)
+        .arg("--opencode-home")
+        .arg(&env.opencode_home)
         .args(["search", "CLI_USAGE_NEEDLE", "--no-sync"])
         .output()
         .unwrap();

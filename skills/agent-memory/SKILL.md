@@ -73,12 +73,20 @@ agent-memory compact                 # FTS5 병합 + VACUUM
 agent-memory delete-session <session_id> --exclude
 ```
 
-## 3. 설정 (`~/.config/agent-memory/config.toml`)
+## 3. OpenCode 연동
+
+- OpenCode V2 세션은 `~/.local/share/opencode/opencode.db`에서 자동 수집됩니다 (`OPENCODE_HOME` / `--opencode-home`로 경로 지정 가능).
+- OpenCode MCP 설정은 `opencode.jsonc`의 `mcp.servers.agent-memory`를 사용합니다. Code Mode를 끄면 `search_memory`, `recall` 도구가 직접 노출되고, 켜두면 `agent-memory_search_memory`처럼 서버 접두사가 붙을 수 있습니다.
+- 검색/세션 조회 시 `--agent opencode` 또는 `source_agent: "opencode"`로 OpenCode 기록만 필터링할 수 있습니다.
+- 이 스킬을 OpenCode 전역에서 쓰려면 `~/.config/opencode/skills/agent-memory/SKILL.md`에 복사하세요.
+
+## 4. 설정 (`~/.config/agent-memory/config.toml`)
 
 ```toml
 usage_metrics = true          # env: AGENT_MEMORY_USAGE_METRICS
 auto_curate = true            # env: AGENT_MEMORY_AUTO_CURATE
 auto_curate_limit = 50        # env: AGENT_MEMORY_AUTO_CURATE_LIMIT
+# opencode_home = "/home/you/.local/share/opencode"  # env: OPENCODE_HOME
 # curation_model_dir = "~/.local/share/agent-memory/models/curation"
 ```
 

@@ -12,6 +12,7 @@ use tempfile::TempDir;
 pub struct FixtureEnv {
     pub tmp: TempDir,
     pub ag_home: PathBuf,
+    pub opencode_home: PathBuf,
     pub db_path: PathBuf,
     pub cfg: Config,
 }
@@ -20,11 +21,14 @@ impl FixtureEnv {
     pub fn new() -> Self {
         let tmp = TempDir::new().unwrap();
         let ag_home = tmp.path().join("antigravity");
+        let opencode_home = tmp.path().join("opencode");
         let db_path = tmp.path().join("memory.db");
         let cfg = Config::for_test(db_path.clone(), ag_home.clone());
+        assert_eq!(cfg.opencode_home, opencode_home);
         Self {
             tmp,
             ag_home,
+            opencode_home,
             db_path,
             cfg,
         }
@@ -32,6 +36,10 @@ impl FixtureEnv {
 
     pub fn open_storage(&self) -> Storage {
         Storage::open(&self.db_path).unwrap()
+    }
+
+    pub fn opencode_db_path(&self) -> PathBuf {
+        self.opencode_home.join("opencode.db")
     }
 
     pub fn transcript_path(&self, session_id: &str) -> PathBuf {
