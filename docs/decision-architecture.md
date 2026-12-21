@@ -28,15 +28,11 @@ Before embedding any model, `agent-memory` collects local-only usage signals in 
 
 ---
 
-## Phase 3: Open-Weight Jev-Style Model Benchmark & Colab Adaptation (In Progress)
+## Phase 3: Open-Weight Model Adaptation & ONNX Export (Completed)
 
-Rather than using traditional tabular ML or legacy BERT encoders, Phase 3 evaluates compact **native single-pass Jev-style decision models** that accept the exact same `(state, questions)` schema (`noul` / `choice` / `score`) with zero text generation:
+Evaluated compact multilingual encoder/decision models (`mmBERT-base` / `convaiinnovations/laya-multilingual`, Apache 2.0, 100+ languages including Korean) and fine-tuned a single-pass message curation classifier using Teacher soft-labels (`scripts/label_curation_teacher.py`, `scripts/agree_filter.py`):
 
-1. **`convaiinnovations/laya-multilingual`** (322M, `mmBERT-base`, **Apache 2.0**, ONNX INT4 ~278 MB / INT8 ~320–420 MB, 100+ languages including Korean, pure text).
-2. **`LiquidAI/d1-omni-600M`** (587M, `LFM2.5-Encoder-350M` trunk + vision/audio, `system_one` single-pass API).
-
-- **Colab one-click benchmark**: `notebooks/decision_model_benchmark.ipynb` (with `notebooks/eval_fts_candidates.json` embedded) runs both models head-to-head on the 30-case corpus in Colab without requiring Rust.
-- **Adaptation**: Once the winner is selected, calibrate/adapt it using `usage_log` implicit feedback + Teacher `noul` labels.
+- **Training & INT8 ONNX export**: [notebooks/mmbert_curation_train_onnx.ipynb](../notebooks/mmbert_curation_train_onnx.ipynb) fine-tunes `mmBERT-base` on `notebooks/curation_dataset.json` and exports a quantized INT8 ONNX model (`model_int8.onnx` ~295 MB + `tokenizer.json` ~33 MB).
 
 ---
 
@@ -44,7 +40,7 @@ Rather than using traditional tabular ML or legacy BERT encoders, Phase 3 evalua
 
 - **Default binary**: Stays single-file, zero-ML-dependency, sub-10ms FTS5 search.
 - **Opt-in (`--features decision`)**:
-  - Uses `ort` + `tokenizers` to load the local fine-tuned `mmBERT-base` INT8 ONNX model (`~/.local/share/agent-memory/models/curation/model_int8.onnx`, 295 MB, ~11–48 ms/event on CPU).
+  - Uses `ort` + `tokenizers` to load the local fine-tuned `mmBERT-base` INT8 ONNX model (`~/.local/share/agent-memory/models/curation/model_int8.onnx` on Linux, `%LOCALAPPDATA%\agent-memory\models\curation\model_int8.onnx` on Windows, or `curation_model_dir` in `config.toml`; 295 MB + 33 MB `tokenizer.json`, ~11–48 ms/event on CPU). If the model files are absent, background `auto_curate` silently no-ops.
   - Stores derived classifications in `event_curation` (schema v3, pointing back to `event_id`; raw `events` remain lossless).
   - `agent-memory curate` defaults to conversation messages (`event_type = 'message'`, pass `--all-events` to include tool chatter) to avoid wasting inference on raw tool logs.
   - `search_memory` (MCP) and `agent-memory search` (CLI) automatically apply a gentle score multiplier (`1.25x` for `decision`/`preference`/`resolution`, `0.65x` for `noise`) and expose `curated_only` / `curation_kind` (`--curated-only` / `--kind`) filters.

@@ -7,14 +7,14 @@ Principles
 2. No server, no API key, single binary by default; heavy features are opt-in (feature flags).
 3. Every derived item points back to an original `event_id`.
 
-## v0.2: Usage metrics and adoption
-- `usage_log` table: tool/CLI call, query, result count, latency, caller agent, timestamp (no result bodies).
-- `agent-memory usage [--since 7d]`: calls per tool/agent, zero-result rate, repeated-query rate, and "follow-up rate" (search followed by context/detail = result was used).
-- Metrics are local only and can be disabled (`usage_metrics = false`).
-- `docs/agent-rules.md`: copy-paste rule snippets (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`) telling agents to call `search_memory` first.
-- Grow `tests/eval_search.rs` with real queries; track hit@k per release.
+## v0.2: Usage metrics and adoption (Implemented)
+- `usage_log` table: tool/CLI call, query, result count, latency, caller agent, timestamp (no result bodies). — implemented
+- `agent-memory usage [--since 7d]`: calls per tool/agent, zero-result rate, repeated-query rate, and "follow-up rate" (search followed by context/detail = result was used). — implemented
+- Metrics are local only and can be disabled (`usage_metrics = false`). — implemented
+- Agent usage skill (`skills/agent-memory/SKILL.md`) guiding agents to call `recall` / `search_memory` first. — implemented
+- Expanded `tests/eval_search.rs` (30-case shared corpus in `tests/fixtures/eval_corpus.json`) to track `Recall@1` and `MRR`. — implemented
 
-## v0.3: Multi-agent ingest
+## v0.3: Multi-agent ingest (In Progress)
 - Extract a `Source` trait (discover files, parse incrementally, normalize to `Event`); Antigravity becomes one implementation, with a store-backed sync hook for database sources (implemented for OpenCode V2 SQLite).
 - Add `agent` (source) column and `--agent` filter on search/sessions/MCP tools; cross-agent search stays the default.
 - Parsers, in order of how stable/documented the log format is:
@@ -32,10 +32,10 @@ Principles
 - `reindex --embeddings` rebuilds from raw events. Default binary stays dependency-free.
 - Decide with v0.2 data: ship only if the zero-result rate shows keyword search is the bottleneck.
 
-## v0.5: Curated memory layer
-- `remember` / `recall` MCP tools; tables for decisions, preferences, session summaries, each with `source_event_ids`.
-- Supersede/deprecate semantics (latest wins, history kept).
-- Summaries are written by the calling agent; the tool stays LLM-free.
+## v0.5: Curated memory layer (Implemented)
+- `remember` / `recall` MCP tools and CLI (`remember`, `recall`, `unsummarized`); `curated_memories` table for `pattern`, `troubleshooting`, `preference`, and `session_summary`, each with `source_event_ids`. — implemented
+- `topic_key` supersede/archive semantics (latest active wins, history kept). — implemented
+- Summaries are written by the calling agent; the default binary stays LLM-free. — implemented
 
 ## v0.6+: Hardening
 - Better secret detection (gitleaks-grade rules), retroactive re-scan command.

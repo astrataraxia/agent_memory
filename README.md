@@ -10,6 +10,8 @@ Local raw event log memory for AI coding agents, backed by Rust and SQLite FTS5.
 - **Noise filtering and secret redaction**: Drops Antigravity UI-only tool chatter (`update_focus`, `update_steps`) plus self-memory MCP calls/results, and keeps `thinking`/reasoning inside `metadata_json` outside the search index. Masks common secret formats (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, PEM private keys) before writing to SQLite.
 - **Subagent session linking**: Classifies spawned subagent logs/sessions under `session_kind = "subagent"` with their `parent_session_id`. Subagent entries stay searchable by default and stay hidden from default session listings unless requested.
 - **Incremental sync**: Tracks `(byte_offset, line_number, mtime, size)` per transcript file for O(1) skips, and per-session fingerprints for store-backed sources such as OpenCode so mutable parts/text updates are re-indexed. MCP startup runs a one-shot background catch-up sync serialized against per-call lazy syncs capped at 1500 ms.
+- **Curated memory layer**: Provides `remember` and `recall` (MCP tools & CLI) to store distilled `pattern`, `troubleshooting`, `preference`, and `session_summary` entries with `topic_key` supersede history and links back to `source_event_ids`.
+- **Optional local ONNX curation**: Behind `--features decision`, classifies conversation messages locally with an INT8 ONNX model (`model_int8.onnx` + `tokenizer.json`) to boost decisions/preferences/resolutions and down-rank noise, with silent no-op fallback when the model is not installed.
 
 ## Build
 
@@ -30,6 +32,33 @@ On Windows:
 ```powershell
 cargo build --release
 ```
+
+### Optional: Local ONNX curation model (`--features decision`)
+
+The default binary (`cargo build --release`) requires **no ML model** — FTS5 search, `remember`/`recall`, HTML reports, and the MCP server all work out of the box.
+
+If you build with `--features decision`, download the pre-built INT8 ONNX model (`curation-mmbert-int8.tar.gz`, 230 MB compressed / 328 MB unpacked) from the [`models-v1` release](https://github.com/astrataraxia/agent_memory/releases/tag/models-v1):
+
+On Linux:
+
+```bash
+mkdir -p ~/.local/share/agent-memory/models/curation
+curl -fL https://github.com/astrataraxia/agent_memory/releases/download/models-v1/curation-mmbert-int8.tar.gz \
+  | tar -xz -C ~/.local/share/agent-memory/models/curation
+```
+
+On Windows (PowerShell):
+
+```powershell
+$dir = "$env:LOCALAPPDATA\agent-memory\models\curation"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+curl.exe -fL https://github.com/astrataraxia/agent_memory/releases/download/models-v1/curation-mmbert-int8.tar.gz -o "$env:TEMP\curation-mmbert-int8.tar.gz"
+tar -xzf "$env:TEMP\curation-mmbert-int8.tar.gz" -C $dir
+```
+
+`agent-memory` looks for `model_int8.onnx` and `tokenizer.json` in the default paths above (or a custom directory via `curation_model_dir` in `config.toml` / `--model-dir <path>`). Checksums are published in `SHA256SUMS` alongside the release asset.
+
+If the model files are not present, background `auto_curate` silently skips without error. To train and export your own INT8 ONNX model, see [notebooks/mmbert_curation_train_onnx.ipynb](notebooks/mmbert_curation_train_onnx.ipynb) and [docs/decision-architecture.md](docs/decision-architecture.md).
 
 ## CLI usage
 
@@ -73,11 +102,19 @@ agent-memory sessions --include-subagents --limit 15
 
 # Delete a session and exclude it from future syncs
 agent-memory delete-session <session_id> --exclude
+
+# Save and recall curated memories (pattern, troubleshooting, preference, session_summary)
+agent-memory remember --kind preference --title "Python package manager" --summary "Use uv for Python dependencies" --topic-key "python-pkg"
+agent-memory recall "uv" --kind preference
+agent-memory recall --list-topics
+
+# List sessions that do not yet have a session_summary
+agent-memory unsummarized --min-messages 10 --limit 20
 ```
 
 ## MCP configuration
 
-Exposes four tools (`search_memory`, `get_session_context`, `get_event_detail`, `list_recent_sessions`) over stdio JSON-RPC 2.0:
+Exposes six tools (`search_memory`, `get_session_context`, `get_event_detail`, `list_recent_sessions`, `remember`, `recall`) over stdio JSON-RPC 2.0:
 
 ```json
 {
@@ -104,7 +141,7 @@ OpenCode V2 reads MCP servers from `mcp.servers` (not directly under `mcp`). Add
       "agent-memory": {
         "type": "local",
         "command": ["/usr/local/bin/agent-memory", "mcp"],
-        // Optional: expose the four tools directly instead of through Code Mode.
+        // Optional: expose the six tools directly instead of through Code Mode.
         "codemode": false
       }
     }
@@ -160,10 +197,18 @@ cargo test --lib
 # Functional suites only (ingest, opencode, search, mcp, cli)
 cargo test --test '*'
 
+# Property-based tests (Tier 1 of the 3-tier verification pipeline)
+cargo test --test proptest_core
+
 # Full suite
 cargo test
 ```
 
-## Roadmap
+For TLA+ protocol model checking (`IngestSync.tla`) and Kani bounded model checking (`truncate.rs`), see [formal/README.md](formal/README.md).
 
-See [ROADMAP.md](ROADMAP.md).
+## Documentation
+
+- [ROADMAP.md](ROADMAP.md) — planned milestones and non-goals
+- [CHANGELOG.md](CHANGELOG.md) — notable changes per release
+- [docs/decision-architecture.md](docs/decision-architecture.md) — usage telemetry and local ONNX curation architecture
+- [formal/README.md](formal/README.md) — 3-tier formal verification (`proptest`, TLA+, Kani)
