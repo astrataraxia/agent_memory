@@ -1,8 +1,8 @@
 [package]
 name = "agent-memory"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "Local-first, lossless raw event log agent memory powered by SQLite FTS5"
+description = "Local-first, lossless raw event log agent memory powered by SQLite FTS5 and read-only SQL"
 license = "Apache-2.0"
 repository = "https://github.com/astrataraxia/agent_memory"
 readme = "README.md"

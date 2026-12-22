@@ -8,7 +8,7 @@ Principles
 3. Preserve safety and integrity guardrails at ingest (secret redaction, self-memory recursion filtering, and lossless `full=true` source pointers), while keeping task/reasoning context verbatim.
 4. Any optional derived record (e.g., explicit `curated_memories`) must remain rebuildable and point back to original `event_id`s.
 
-## v1.0: Bitter Lesson Architecture (In Progress — Next Major Release)
+## v1.0: Bitter Lesson Architecture (Implemented — v1.0.0)
 
 Aligns the codebase with the closed-loop raw-log philosophy described in *The bitter lesson for agent memory* (Hatchery) and validated in `clavia-labs/agent-memory-benchmarks`.
 
@@ -27,12 +27,12 @@ Aligns the codebase with the closed-loop raw-log philosophy described in *The bi
 - Add a first-class read-only SQLite query tool (`query_sql`, MCP + CLI `sql`) guarded by `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, single read-only statement validation, row limit (`max_rows`), query length cap, and execution timeout (`progress_handler`).
 - Add `from_date`, `to_date`, `session_ids` filters, and `offset` pagination to `search_memory` and `list_recent_sessions`.
 
-### Phase 4 — Reproducible benchmark verification
-- Add a lightweight benchmark adapter inspired by `clavia-labs/agent-memory-benchmarks` (starting with LongMemEval V1-S or DolphinBench).
-- Measure accuracy, token cost, and latency comparing raw FTS5 alone vs raw FTS5 + `query_sql`.
+### Phase 4 — Reproducible benchmark verification (Implemented)
+- Added a lightweight LongMemEval-style benchmark adapter in `benchmarks/` inspired by `clavia-labs/agent-memory-benchmarks`.
+- Measured accuracy, estimated tokens, errors, and interleaved A/B latency comparing raw FTS5 alone (`6/12`, ~3,167 tokens) vs raw FTS5 + `query_sql` (`12/12`, ~1,148 tokens).
 
-### Phase 5 — Release & docs simplification (`v1.0.0`)
-- Simplify `README.md`, `CHANGELOG.md`, and `Cargo.toml` around the zero-ML raw-log + FTS5 + read-only SQL architecture and bump crate version to `1.0.0`.
+### Phase 5 — Release & docs simplification (`v1.0.0`) (Implemented)
+- Simplified `README.md`, `CHANGELOG.md`, and `Cargo.toml` around the zero-ML raw-log + FTS5 + read-only SQL architecture and bumped crate version to `1.0.0`.
 
 ## Historical / Prior Milestones (v0.2–v0.5)
 
