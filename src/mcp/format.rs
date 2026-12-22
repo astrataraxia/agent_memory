@@ -1,6 +1,6 @@
 use crate::domain::{
-    estimate_tokens, CuratedMemoryRecord, EventDetailResult, RememberResult, SearchHit,
-    SessionContextResult, SessionKind, SessionSummary,
+    estimate_tokens, EventDetailResult, SearchHit, SessionContextResult, SessionKind,
+    SessionSummary,
 };
 use serde_json::Value;
 use std::collections::hash_map::RandomState;
@@ -223,72 +223,6 @@ pub fn format_sessions_compact(sessions: &[SessionSummary], sync_status: &Value)
             proj_tag,
             title
         );
-    }
-
-    out.trim_end().to_string()
-}
-
-pub fn format_remember_compact(result: &RememberResult, sync_status: &Value) -> String {
-    let sync_note = format_sync_note(sync_status);
-    let key_tag = result
-        .topic_key
-        .as_deref()
-        .map(|k| format!(" key={}", k))
-        .unwrap_or_default();
-    let sup_tag = result
-        .superseded_id
-        .map(|id| format!(" (superseded id={})", id))
-        .unwrap_or_default();
-    format!(
-        "Saved curated memory id={} [{}]{}{}{}",
-        result.id, result.kind, key_tag, sup_tag, sync_note
-    )
-}
-
-pub fn format_recall_compact(
-    records: &[CuratedMemoryRecord],
-    list_topics: bool,
-    include_details: bool,
-    sync_status: &Value,
-) -> String {
-    let mut out = String::new();
-    let sync_note = format_sync_note(sync_status);
-    let _ = writeln!(out, "Curated memories ({}){}:", records.len(), sync_note);
-
-    for r in records {
-        let proj_tag = r
-            .project_path
-            .as_deref()
-            .map(basename_or_tail)
-            .filter(|p| !p.is_empty())
-            .unwrap_or("global");
-        let key_tag = r
-            .topic_key
-            .as_deref()
-            .map(|k| format!(" key={}", k))
-            .unwrap_or_default();
-        if list_topics {
-            let _ = writeln!(
-                out,
-                "- id={} [{}] ({}){} | {}",
-                r.id, r.kind, proj_tag, key_tag, r.title
-            );
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "- id={} [{}] ({}){} (recalls={}) | {}",
-            r.id, r.kind, proj_tag, key_tag, r.recall_count, r.title
-        );
-        let _ = writeln!(out, "  {}", r.summary);
-        if include_details {
-            if let Some(ref details) = r.details {
-                let _ = writeln!(out, "  details: {}", details);
-            }
-        }
-        if !r.source_event_ids.is_empty() {
-            let _ = writeln!(out, "  refs: events={:?}", r.source_event_ids);
-        }
     }
 
     out.trim_end().to_string()

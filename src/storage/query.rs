@@ -109,17 +109,12 @@ impl Storage {
             }
 
             sql.push_str(
-                " * CASE WHEN ec.kind IN ('decision', 'preference', 'resolution') THEN 1.25 WHEN ec.kind = 'noise' THEN 0.65 ELSE 1.0 END",
-            );
-
-            sql.push_str(
                 ") AS score,
                  ABS(fts_matches.raw_bm25) AS raw_bm25,
                  MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
                  FROM fts_matches
                  JOIN events e ON e.id = fts_matches.rowid
                  JOIN sessions s ON s.session_id = e.session_id
-                 LEFT JOIN event_curation ec ON ec.event_id = e.id
                  WHERE 1=1",
             );
         } else {
@@ -135,7 +130,6 @@ impl Storage {
                         MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
-                 LEFT JOIN event_curation ec ON ec.event_id = e.id
                  WHERE 1=1",
             );
         }
@@ -202,15 +196,6 @@ impl Storage {
         if let Some(date_to) = q.date_to.as_deref().filter(|s| !s.is_empty()) {
             sql.push_str(" AND e.timestamp <= ?");
             bind_values.push(Value::Text(inclusive_date_upper_bound(date_to)));
-        }
-
-        if q.curated_only {
-            sql.push_str(" AND ec.kind IN ('decision', 'preference', 'resolution')");
-        }
-
-        if let Some(kind) = q.curation_kind {
-            sql.push_str(" AND ec.kind = ?");
-            bind_values.push(Value::Text(kind.as_str().to_string()));
         }
 
         match (use_fts, q.sort) {

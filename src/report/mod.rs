@@ -1,7 +1,4 @@
-use crate::domain::{
-    CuratedMemoryKind, CuratedMemoryRecord, CuratedMemoryStatus, CurationKind, DbStats,
-    RecallQuery, UsageSummary, CLI_TOOL_SEARCH, TOOL_SEARCH_MEMORY,
-};
+use crate::domain::{DbStats, UsageSummary, CLI_TOOL_SEARCH, TOOL_SEARCH_MEMORY};
 use crate::storage::usage::parse_since_seconds;
 use crate::storage::Storage;
 use anyhow::Result;
@@ -11,12 +8,10 @@ use std::collections::BTreeMap;
 
 const TEMPLATE_HTML: &str = include_str!("template.html");
 const REPORT_DATA_PLACEHOLDER: &str = "__AGENT_MEMORY_REPORT_JSON__";
-const MAX_CONTENT_PREVIEW_CHARS: usize = 600;
 
 #[derive(Debug, Clone)]
 pub struct ReportOptions {
     pub since: String,
-    pub curated_limit: usize,
     pub session_limit: usize,
     pub query_limit: usize,
     pub include_subagents: bool,
@@ -26,7 +21,6 @@ impl Default for ReportOptions {
     fn default() -> Self {
         Self {
             since: "30d".to_string(),
-            curated_limit: 100,
             session_limit: 50,
             query_limit: 50,
             include_subagents: false,
@@ -54,7 +48,6 @@ pub struct ProjectStatRow {
     pub project_path: String,
     pub sessions: i64,
     pub events: i64,
-    pub curated: i64,
     pub last_updated: String,
 }
 
@@ -88,22 +81,6 @@ pub struct RecentUsageRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CuratedItemRow {
-    pub event_id: i64,
-    pub session_id: String,
-    pub session_title: Option<String>,
-    pub project_path: Option<String>,
-    pub timestamp: String,
-    pub role: String,
-    pub kind: String,
-    pub confidence: f64,
-    pub worth_saving_prob: f64,
-    pub model_name: String,
-    pub content: String,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct SessionReportRow {
     pub session_id: String,
     pub source_agent: String,
@@ -114,7 +91,6 @@ pub struct SessionReportRow {
     pub started_at: String,
     pub updated_at: String,
     pub event_count: i64,
-    pub curated_count: i64,
     pub subagent_count: i64,
 }
 
@@ -124,17 +100,12 @@ pub struct ReportData {
     pub since: String,
     pub stats: DbStats,
     pub usage: UsageSummary,
-    pub curation_counts: BTreeMap<String, i64>,
-    pub uncurated_messages: i64,
     pub event_breakdown: Vec<EventBreakdownRow>,
     pub daily_activity: Vec<DailyActivityRow>,
     pub projects: Vec<ProjectStatRow>,
     pub top_queries: Vec<QueryStatRow>,
     pub zero_result_queries: Vec<ZeroResultQueryRow>,
     pub recent_usage: Vec<RecentUsageRow>,
-    pub curated_items: Vec<CuratedItemRow>,
-    pub curated_memory_counts: BTreeMap<String, i64>,
-    pub curated_memories: Vec<CuratedMemoryRecord>,
     pub sessions: Vec<SessionReportRow>,
 }
 
@@ -148,26 +119,6 @@ pub fn build_report(storage: &Storage, opts: &ReportOptions) -> Result<ReportDat
     let stats = storage.stats()?;
     let usage = storage.usage_summary(&opts.since)?;
 
-    let raw_curation_counts = storage.curation_counts()?;
-    let mut curation_counts = BTreeMap::new();
-    for kind in CurationKind::ALL {
-        curation_counts.insert(
-            kind.as_str().to_string(),
-            raw_curation_counts.get(&kind).copied().unwrap_or(0),
-        );
-    }
-
-    let uncurated_messages: i64 = storage.conn().query_row(
-        "SELECT COUNT(*)
-         FROM events e
-         LEFT JOIN event_curation ec ON ec.event_id = e.id
-         WHERE ec.event_id IS NULL
-           AND e.event_type = 'message'
-           AND LENGTH(TRIM(e.content)) >= 4",
-        [],
-        |r| r.get(0),
-    )?;
-
     let event_breakdown = query_event_breakdown(storage)?;
     let daily_activity = query_daily_activity(storage, 30)?;
     let projects = query_projects(storage)?;
@@ -176,8 +127,6 @@ pub fn build_report(storage: &Storage, opts: &ReportOptions) -> Result<ReportDat
     let top_queries = query_top_queries(storage, since_secs, opts.query_limit)?;
     let zero_result_queries = query_zero_result_queries(storage, since_secs, opts.query_limit)?;
     let recent_usage = query_recent_usage(storage, since_secs, opts.query_limit)?;
-    let curated_items = query_curated_items(storage, opts.curated_limit)?;
-    let (curated_memory_counts, curated_memories) = query_curated_memories_report(storage)?;
     let sessions = query_sessions(storage, opts.session_limit, opts.include_subagents)?;
 
     Ok(ReportData {
@@ -185,17 +134,12 @@ pub fn build_report(storage: &Storage, opts: &ReportOptions) -> Result<ReportDat
         since: opts.since.clone(),
         stats,
         usage,
-        curation_counts,
-        uncurated_messages,
         event_breakdown,
         daily_activity,
         projects,
         top_queries,
         zero_result_queries,
         recent_usage,
-        curated_items,
-        curated_memory_counts,
-        curated_memories,
         sessions,
     })
 }
@@ -288,11 +232,9 @@ fn query_projects(storage: &Storage) -> Result<Vec<ProjectStatRow>> {
         "SELECT COALESCE(NULLIF(TRIM(s.project_path), ''), '(unassigned)') AS proj,
                 COUNT(DISTINCT s.session_id) AS sessions,
                 COUNT(e.id) AS events,
-                COUNT(CASE WHEN ec.kind IS NOT NULL AND ec.kind != 'noise' THEN 1 END) AS curated,
                 MAX(s.updated_at) AS last_updated
          FROM sessions s
          LEFT JOIN events e ON e.session_id = s.session_id
-         LEFT JOIN event_curation ec ON ec.event_id = e.id
          GROUP BY proj
          ORDER BY events DESC
          LIMIT 30",
@@ -303,8 +245,7 @@ fn query_projects(storage: &Storage) -> Result<Vec<ProjectStatRow>> {
                 project_path: row.get(0)?,
                 sessions: row.get(1)?,
                 events: row.get(2)?,
-                curated: row.get(3)?,
-                last_updated: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                last_updated: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -445,39 +386,6 @@ fn query_recent_usage(
     Ok(out)
 }
 
-fn query_curated_items(storage: &Storage, limit: usize) -> Result<Vec<CuratedItemRow>> {
-    let mut stmt = storage.conn().prepare(
-        "SELECT e.id, e.session_id, s.title, s.project_path, e.timestamp, e.role,
-                ec.kind, ec.confidence, ec.worth_saving_prob, ec.model_name, e.content
-         FROM event_curation ec
-         JOIN events e ON e.id = ec.event_id
-         JOIN sessions s ON s.session_id = e.session_id
-         ORDER BY (ec.kind = 'noise') ASC, e.timestamp DESC, e.id DESC
-         LIMIT ?1",
-    )?;
-    let rows = stmt
-        .query_map([limit as i64], |row| {
-            let raw_content: String = row.get(10)?;
-            let (content, truncated) = truncate_chars(&raw_content, MAX_CONTENT_PREVIEW_CHARS);
-            Ok(CuratedItemRow {
-                event_id: row.get(0)?,
-                session_id: row.get(1)?,
-                session_title: row.get(2)?,
-                project_path: row.get(3)?,
-                timestamp: row.get(4)?,
-                role: row.get(5)?,
-                kind: row.get(6)?,
-                confidence: row.get(7)?,
-                worth_saving_prob: row.get(8)?,
-                model_name: row.get(9)?,
-                content,
-                truncated,
-            })
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
 fn query_sessions(
     storage: &Storage,
     limit: usize,
@@ -492,9 +400,6 @@ fn query_sessions(
         "SELECT s.session_id, s.source_agent, s.session_kind, s.parent_session_id,
                 s.project_path, s.title, s.started_at, s.updated_at,
                 (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count,
-                (SELECT COUNT(*) FROM events e
-                   JOIN event_curation ec ON ec.event_id = e.id
-                  WHERE e.session_id = s.session_id AND ec.kind != 'noise') AS curated_count,
                 (SELECT COUNT(*) FROM sessions sub
                   WHERE sub.parent_session_id = s.session_id) AS subagent_count
          FROM sessions s
@@ -516,60 +421,16 @@ fn query_sessions(
                 started_at: row.get(6)?,
                 updated_at: row.get(7)?,
                 event_count: row.get(8)?,
-                curated_count: row.get(9)?,
-                subagent_count: row.get(10)?,
+                subagent_count: row.get(9)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-fn query_curated_memories_report(
-    storage: &Storage,
-) -> Result<(BTreeMap<String, i64>, Vec<CuratedMemoryRecord>)> {
-    let mut counts = BTreeMap::new();
-    for kind in CuratedMemoryKind::ALL {
-        counts.insert(kind.as_str().to_string(), 0);
-    }
-
-    let mut records = storage.recall_memories(&RecallQuery {
-        status: Some(CuratedMemoryStatus::Active),
-        include_global: true,
-        record_recall: false,
-        limit: 100,
-        ..Default::default()
-    })?;
-
-    for rec in &records {
-        *counts.entry(rec.kind.as_str().to_string()).or_insert(0) += 1;
-    }
-
-    let superseded = storage.recall_memories(&RecallQuery {
-        status: Some(CuratedMemoryStatus::Superseded),
-        include_global: true,
-        record_recall: false,
-        limit: 50,
-        ..Default::default()
-    })?;
-    records.extend(superseded);
-
-    Ok((counts, records))
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
-    let mut iter = s.chars();
-    let taken: String = iter.by_ref().take(max_chars).collect();
-    if iter.next().is_some() {
-        (format!("{}…", taken.trim_end()), true)
-    } else {
-        (taken, false)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decision::CurationPrediction;
     use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
 
     #[test]
@@ -604,47 +465,13 @@ mod tests {
         }];
         storage.write_batch(Some(&session), &events, None).unwrap();
 
-        let uncurated = storage.list_uncurated_events(10, true).unwrap();
-        let event_id = uncurated[0].0;
-        storage
-            .upsert_event_curation(
-                event_id,
-                &CurationPrediction {
-                    kind: CurationKind::Preference,
-                    confidence: 0.94,
-                    worth_saving_prob: 0.96,
-                    worth_saving: true,
-                    probs: BTreeMap::new(),
-                },
-                "test-model",
-            )
-            .unwrap();
-
         storage
             .record_search_usage("antigravity", TOOL_SEARCH_MEMORY, "uv", &[], false, 12)
-            .unwrap();
-
-        storage
-            .remember_memory(&crate::domain::CuratedMemoryInput {
-                kind: CuratedMemoryKind::Pattern,
-                project_path: Some("/repo/agent_memory".into()),
-                topic_key: Some("workflow/uv".into()),
-                title: "Use uv for Python".into(),
-                summary: "Standardize on uv for Python tooling".into(),
-                details: None,
-                tags: vec!["python".into()],
-                source_session_id: Some("sess-rpt-1".into()),
-                source_event_ids: vec![event_id],
-            })
             .unwrap();
 
         let data = build_report(&storage, &ReportOptions::default()).unwrap();
         assert_eq!(data.stats.session_count, 1);
         assert_eq!(data.stats.event_count, 1);
-        assert_eq!(data.curation_counts.get("preference"), Some(&1));
-        assert_eq!(data.curated_items.len(), 1);
-        assert_eq!(data.curated_memory_counts.get("pattern"), Some(&1));
-        assert_eq!(data.curated_memories.len(), 1);
         assert_eq!(data.zero_result_queries.len(), 1);
         assert_eq!(data.zero_result_queries[0].query, "uv");
         assert_eq!(data.sessions.len(), 1);

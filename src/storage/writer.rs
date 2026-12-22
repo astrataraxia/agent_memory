@@ -106,7 +106,7 @@ impl Storage {
         let mut result = BatchWriteResult::default();
 
         if let Some(sess) = session {
-            let sess_sql = if replace_existing {
+            let sess_sql =
                 "INSERT INTO sessions (session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at)
                  VALUES (?1, ?2, COALESCE(?3, 'user'), ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(session_id) DO UPDATE SET
@@ -115,18 +115,7 @@ impl Storage {
                      project_path = COALESCE(excluded.project_path, sessions.project_path),
                      title = COALESCE(excluded.title, sessions.title),
                      started_at = CASE WHEN excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
-                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END"
-            } else {
-                "INSERT INTO sessions (session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at)
-                 VALUES (?1, ?2, COALESCE(?3, 'user'), ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                     session_kind = CASE WHEN ?3 IS NOT NULL THEN ?3 ELSE sessions.session_kind END,
-                     parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
-                     project_path = COALESCE(excluded.project_path, sessions.project_path),
-                     title = COALESCE(excluded.title, sessions.title),
-                     started_at = CASE WHEN excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
-                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END"
-            };
+                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END";
             tx.execute(
                 sess_sql,
                 params![

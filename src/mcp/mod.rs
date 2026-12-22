@@ -49,7 +49,6 @@ pub fn run_stdio_server(cfg: Config) -> Result<()> {
             }
         }
         bg_coord.mark_finished();
-        bg_coord.spawn_background_curation(&bg_cfg);
     });
 
     let stdin = io::stdin();
