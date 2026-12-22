@@ -121,9 +121,9 @@ impl Storage {
                  VALUES (?1, ?2, COALESCE(?3, 'user'), ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(session_id) DO UPDATE SET
                      session_kind = CASE WHEN ?3 IS NOT NULL THEN ?3 ELSE sessions.session_kind END,
-                     parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
-                     project_path = COALESCE(sessions.project_path, excluded.project_path),
-                     title = COALESCE(sessions.title, excluded.title),
+                     parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+                     project_path = COALESCE(excluded.project_path, sessions.project_path),
+                     title = COALESCE(excluded.title, sessions.title),
                      started_at = CASE WHEN excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
                      updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END"
             };
@@ -264,5 +264,109 @@ impl Storage {
 
         tx.commit()?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::SessionKind;
+
+    #[test]
+    fn incremental_write_updates_non_null_session_metadata() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let initial = SessionRecord {
+            session_id: "session-metadata".into(),
+            source_agent: "claude".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: Some("old-parent".into()),
+            project_path: Some("/old/project".into()),
+            title: Some("Old title".into()),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        storage.write_batch(Some(&initial), &[], None).unwrap();
+
+        let updated = SessionRecord {
+            parent_session_id: Some("new-parent".into()),
+            project_path: Some("/new/project".into()),
+            title: Some("New title".into()),
+            updated_at: "2026-12-02T00:00:00Z".into(),
+            ..initial.clone()
+        };
+        storage.write_batch(Some(&updated), &[], None).unwrap();
+
+        let metadata = storage
+            .conn()
+            .query_row(
+                "SELECT parent_session_id, project_path, title FROM sessions WHERE session_id = ?1",
+                params!["session-metadata"],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            metadata,
+            (
+                Some("new-parent".into()),
+                Some("/new/project".into()),
+                Some("New title".into()),
+            )
+        );
+    }
+
+    #[test]
+    fn incremental_write_preserves_metadata_when_new_value_is_null() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let initial = SessionRecord {
+            session_id: "session-metadata-null".into(),
+            source_agent: "claude".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: Some("parent".into()),
+            project_path: Some("/project".into()),
+            title: Some("Title".into()),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        storage.write_batch(Some(&initial), &[], None).unwrap();
+
+        let updated = SessionRecord {
+            parent_session_id: None,
+            project_path: None,
+            title: None,
+            updated_at: "2026-12-02T00:00:00Z".into(),
+            ..initial.clone()
+        };
+        storage.write_batch(Some(&updated), &[], None).unwrap();
+
+        let metadata = storage
+            .conn()
+            .query_row(
+                "SELECT parent_session_id, project_path, title FROM sessions WHERE session_id = ?1",
+                params!["session-metadata-null"],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            metadata,
+            (
+                Some("parent".into()),
+                Some("/project".into()),
+                Some("Title".into()),
+            )
+        );
     }
 }
