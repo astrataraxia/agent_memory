@@ -1,0 +1,307 @@
+[
+  {
+    "question_id": "lme_user_01",
+    "question_type": "single-session-user",
+    "question": "Which Python package manager did the user decide to standardize on?",
+    "answer": "uv",
+    "answer_session_ids": ["s_user_01"],
+    "haystack_session_ids": ["s_user_01", "s_distractor_01"],
+    "haystack_dates": ["2026/12/01 (Tue) 09:00", "2026/12/02 (Wed) 11:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "앞으로 모든 Python 프로젝트 패키지 매니저는 uv로 통일할게. PYTHON_TOOL_MARKER=uv"},
+        {"role": "assistant", "content": "확인했습니다. pyproject.toml과 CI 스크립트도 uv 기준으로 맞추겠습니다."}
+      ],
+      [
+        {"role": "user", "content": "프론트엔드 번들러는 Vite를 계속 사용하자."},
+        {"role": "assistant", "content": "네, Vite 설정을 유지하겠습니다."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "PYTHON_TOOL_MARKER",
+      "expected_substrings": ["PYTHON_TOOL_MARKER=uv"],
+      "expected_session_ids": ["s_user_01"]
+    }
+  },
+  {
+    "question_id": "lme_user_02",
+    "question_type": "single-session-user",
+    "question": "What target board model is connected to the developer workstation?",
+    "answer": "TCC8050",
+    "answer_session_ids": ["s_user_02"],
+    "haystack_session_ids": ["s_user_02", "s_distractor_02"],
+    "haystack_dates": ["2026/12/02 (Wed) 14:30", "2026/12/03 (Thu) 10:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "이 PC에 연결된 타깃 보드는 Telechips TCC8050 보드야. 부팅 로그 확인해줘."},
+        {"role": "assistant", "content": "TCC8050 시리얼 포트를 스캔해서 부팅 로그를 확인하겠습니다."}
+      ],
+      [
+        {"role": "user", "content": "Docker 데몬 메모리 한도를 8GB로 설정했어."},
+        {"role": "assistant", "content": "좋습니다. 빌드 캐시 용량도 함께 확인하겠습니다."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "TCC8050",
+      "expected_substrings": ["TCC8050"],
+      "expected_session_ids": ["s_user_02"]
+    }
+  },
+  {
+    "question_id": "lme_asst_01",
+    "question_type": "single-session-assistant",
+    "question": "Which SQLite PRAGMA fixed concurrent read/write locking errors?",
+    "answer": "PRAGMA journal_mode = WAL",
+    "answer_session_ids": ["s_asst_01"],
+    "haystack_session_ids": ["s_asst_01"],
+    "haystack_dates": ["2026/12/03 (Thu) 15:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "SQLite 동시 접근 시 database is locked 에러가 계속 발생해."},
+        {"role": "assistant", "content": "SQLITE_LOCK_FIX: PRAGMA journal_mode = WAL 과 PRAGMA busy_timeout = 5000 설정으로 락 충돌을 해결했습니다."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "SQLITE_LOCK_FIX",
+      "expected_substrings": ["journal_mode = WAL", "busy_timeout = 5000"],
+      "expected_session_ids": ["s_asst_01"]
+    }
+  },
+  {
+    "question_id": "lme_asst_02",
+    "question_type": "single-session-assistant",
+    "question": "Which cargo command verifies formatting, lints, and locked tests in CI?",
+    "answer": "cargo clippy --all-targets --locked -- -D warnings",
+    "answer_session_ids": ["s_asst_02"],
+    "haystack_session_ids": ["s_asst_02"],
+    "haystack_dates": ["2026/12/04 (Fri) 09:20"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "PR 올리기 전에 어떤 CI 검증 명령을 돌려야 해?"},
+        {"role": "assistant", "content": "CI_CHECK_GUIDE: cargo fmt --all -- --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked 순서로 실행하세요."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "CI_CHECK_GUIDE",
+      "expected_substrings": ["cargo clippy --all-targets --locked -- -D warnings"],
+      "expected_session_ids": ["s_asst_02"]
+    }
+  },
+  {
+    "question_id": "lme_upd_01",
+    "question_type": "knowledge-update",
+    "question": "What is the latest cache TTL configured for API responses?",
+    "answer": "600s",
+    "answer_session_ids": ["s_upd_01_new"],
+    "haystack_session_ids": ["s_upd_01_old", "s_upd_01_new"],
+    "haystack_dates": ["2026/12/01 (Tue) 16:00", "2026/12/12 (Sat) 16:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "CACHE_TTL_SETTING 값을 우선 60s로 두고 테스트하자."},
+        {"role": "assistant", "content": "알겠습니다. CACHE_TTL_SETTING=60s로 적용했습니다."}
+      ],
+      [
+        {"role": "user", "content": "트래픽 분석 결과 CACHE_TTL_SETTING 값을 최종 600s로 상향한다."},
+        {"role": "assistant", "content": "반영했습니다. 최신 CACHE_TTL_SETTING=600s 입니다."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "CACHE_TTL_SETTING",
+      "sql_query": "SELECT session_id, timestamp, content FROM events WHERE content LIKE '%CACHE_TTL_SETTING%' ORDER BY timestamp DESC LIMIT 1",
+      "expected_substrings": ["600s"],
+      "forbidden_substrings": ["60s"],
+      "expected_session_ids": ["s_upd_01_new"]
+    }
+  },
+  {
+    "question_id": "lme_upd_02",
+    "question_type": "knowledge-update",
+    "question": "What is the current deployment region after migration?",
+    "answer": "ap-northeast-2",
+    "answer_session_ids": ["s_upd_02_new"],
+    "haystack_session_ids": ["s_upd_02_old", "s_upd_02_new"],
+    "haystack_dates": ["2026/12/02 (Wed) 08:00", "2026/12/14 (Mon) 08:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "DEPLOY_REGION 초기 설정은 us-west-2로 진행하자."},
+        {"role": "assistant", "content": "DEPLOY_REGION=us-west-2 배포 템플릿을 생성했습니다."}
+      ],
+      [
+        {"role": "user", "content": "지연시간 개선을 위해 DEPLOY_REGION을 ap-northeast-2로 최종 이전했다."},
+        {"role": "assistant", "content": "최신 DEPLOY_REGION=ap-northeast-2로 전환 완료했습니다."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "DEPLOY_REGION",
+      "sql_query": "SELECT session_id, timestamp, content FROM events WHERE content LIKE '%DEPLOY_REGION%' ORDER BY timestamp DESC LIMIT 1",
+      "expected_substrings": ["ap-northeast-2"],
+      "forbidden_substrings": ["us-west-2"],
+      "expected_session_ids": ["s_upd_02_new"]
+    }
+  },
+  {
+    "question_id": "lme_temp_01",
+    "question_type": "temporal-reasoning",
+    "question": "Which release tag was prepared between 2026-12-10 and 2026-12-12?",
+    "answer": "REL_TAG_ALPHA_DEC11",
+    "answer_session_ids": ["s_temp_01_mid"],
+    "haystack_session_ids": ["s_temp_01_early", "s_temp_01_mid", "s_temp_01_late"],
+    "haystack_dates": ["2026/12/05 (Sat) 10:00", "2026/12/11 (Fri) 10:00", "2026/12/18 (Fri) 10:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "릴리즈 노트 점검: REL_TAG_OLD_DEC05 태그를 발행했다."},
+        {"role": "assistant", "content": "REL_TAG_OLD_DEC05 발행 기록을 남겼습니다."}
+      ],
+      [
+        {"role": "user", "content": "릴리즈 노트 점검: REL_TAG_ALPHA_DEC11 태그를 발행했다."},
+        {"role": "assistant", "content": "REL_TAG_ALPHA_DEC11 발행 기록을 남겼습니다."}
+      ],
+      [
+        {"role": "user", "content": "릴리즈 노트 점검: REL_TAG_NEW_DEC18 태그를 발행했다."},
+        {"role": "assistant", "content": "REL_TAG_NEW_DEC18 발행 기록을 남겼습니다."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "릴리즈 노트 점검",
+      "sql_query": "SELECT session_id, timestamp, content FROM events WHERE content LIKE '%REL_TAG_%' AND timestamp >= '2026-12-10' AND timestamp <= '2026-12-12T23:59:59Z'",
+      "expected_substrings": ["REL_TAG_ALPHA_DEC11"],
+      "forbidden_substrings": ["REL_TAG_OLD_DEC05", "REL_TAG_NEW_DEC18"],
+      "expected_session_ids": ["s_temp_01_mid"]
+    }
+  },
+  {
+    "question_id": "lme_temp_02",
+    "question_type": "temporal-reasoning",
+    "question": "Which incident ticket was resolved on 2026-12-15?",
+    "answer": "INC-2026-402",
+    "answer_session_ids": ["s_temp_02_hit"],
+    "haystack_session_ids": ["s_temp_02_other", "s_temp_02_hit"],
+    "haystack_dates": ["2026/12/08 (Tue) 13:00", "2026/12/15 (Tue) 13:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "장애 회고: INC-2026-109 이슈를 해결했다."},
+        {"role": "assistant", "content": "INC-2026-109 원인을 정리했습니다."}
+      ],
+      [
+        {"role": "user", "content": "장애 회고: INC-2026-402 이슈를 해결했다."},
+        {"role": "assistant", "content": "INC-2026-402 원인을 정리했습니다."}
+      ]
+    ],
+    "probe": {
+      "fts_query": "장애 회고",
+      "sql_query": "SELECT session_id, timestamp, content FROM events WHERE content LIKE '%INC-2026-%' AND substr(timestamp, 1, 10) = '2026-12-15'",
+      "expected_substrings": ["INC-2026-402"],
+      "forbidden_substrings": ["INC-2026-109"],
+      "expected_session_ids": ["s_temp_02_hit"]
+    }
+  },
+  {
+    "question_id": "lme_agg_01",
+    "question_type": "multi-session-aggregation",
+    "question": "How many distinct sessions mention PERF_AUDIT_TOKEN?",
+    "answer": "4",
+    "answer_session_ids": ["s_agg_01_a", "s_agg_01_b", "s_agg_01_c", "s_agg_01_d"],
+    "haystack_session_ids": ["s_agg_01_a", "s_agg_01_b", "s_agg_01_c", "s_agg_01_d"],
+    "haystack_dates": [
+      "2026/12/01 (Tue) 10:00",
+      "2026/12/04 (Fri) 10:00",
+      "2026/12/07 (Mon) 10:00",
+      "2026/12/10 (Thu) 10:00"
+    ],
+    "haystack_sessions": [
+      [{"role": "user", "content": "PERF_AUDIT_TOKEN 점검 A: cold start latency"}],
+      [{"role": "user", "content": "PERF_AUDIT_TOKEN 점검 B: FTS5 segment merge"}],
+      [{"role": "user", "content": "PERF_AUDIT_TOKEN 점검 C: WAL checkpoint time"}],
+      [{"role": "user", "content": "PERF_AUDIT_TOKEN 점검 D: JSONL parse throughput"}]
+    ],
+    "probe": {
+      "fts_query": "PERF_AUDIT_TOKEN",
+      "sql_query": "SELECT COUNT(DISTINCT session_id) AS distinct_sessions FROM events WHERE content LIKE '%PERF_AUDIT_TOKEN%'",
+      "expected_aggregate": 4,
+      "expected_substrings": ["4"]
+    }
+  },
+  {
+    "question_id": "lme_agg_02",
+    "question_type": "multi-session-aggregation",
+    "question": "How many total assistant messages contain DEPLOY_VERIFIED_OK across all sessions?",
+    "answer": "3",
+    "answer_session_ids": ["s_agg_02_a", "s_agg_02_b", "s_agg_02_c"],
+    "haystack_session_ids": ["s_agg_02_a", "s_agg_02_b", "s_agg_02_c"],
+    "haystack_dates": [
+      "2026/12/03 (Thu) 18:00",
+      "2026/12/06 (Sun) 18:00",
+      "2026/12/09 (Wed) 18:00"
+    ],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "배포 A 실행: DEPLOY_VERIFIED_OK"},
+        {"role": "assistant", "content": "DEPLOY_VERIFIED_OK 확인 (staging)"}
+      ],
+      [
+        {"role": "user", "content": "배포 B 실행"},
+        {"role": "assistant", "content": "DEPLOY_VERIFIED_OK 확인 (canary)"}
+      ],
+      [
+        {"role": "user", "content": "배포 C 실행"},
+        {"role": "assistant", "content": "DEPLOY_VERIFIED_OK 확인 (prod)"}
+      ]
+    ],
+    "probe": {
+      "fts_query": "DEPLOY_VERIFIED_OK",
+      "sql_query": "SELECT COUNT(*) AS cnt FROM events WHERE role = 'assistant' AND content LIKE '%DEPLOY_VERIFIED_OK%'",
+      "expected_aggregate": 3,
+      "expected_substrings": ["3"]
+    }
+  },
+  {
+    "question_id": "lme_think_01",
+    "question_type": "thinking-rationale",
+    "question": "What rationale was recorded in thinking for choosing trigram FTS5 over a vector DB?",
+    "answer": "THINK_RATIONALE_KOREAN_STEMS",
+    "answer_session_ids": ["s_think_01"],
+    "haystack_session_ids": ["s_think_01"],
+    "haystack_dates": ["2026/12/13 (Sun) 12:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "한국어 검색 인덱스는 어떻게 구성할까?"},
+        {
+          "role": "assistant",
+          "thinking": "THINK_RATIONALE_KOREAN_STEMS: trigram FTS5 matches Korean stems across particles with zero ML runtime overhead.",
+          "content": "FTS5 trigram으로 구성하겠습니다."
+        }
+      ]
+    ],
+    "probe": {
+      "fts_query": "THINK_RATIONALE_KOREAN_STEMS",
+      "sql_query": "SELECT session_id, event_type, content FROM events WHERE event_type = 'thinking' AND content LIKE '%THINK_RATIONALE_KOREAN_STEMS%'",
+      "expected_substrings": ["THINK_RATIONALE_KOREAN_STEMS"],
+      "expected_session_ids": ["s_think_01"]
+    }
+  },
+  {
+    "question_id": "lme_think_02",
+    "question_type": "thinking-rationale",
+    "question": "Why did the agent keep secret redaction even under Bitter Lesson?",
+    "answer": "THINK_KEEP_REDACTION_SAFETY",
+    "answer_session_ids": ["s_think_02"],
+    "haystack_session_ids": ["s_think_02"],
+    "haystack_dates": ["2026/12/16 (Wed) 09:00"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "사전 필터링 다 지우면서 시크릿 마스킹도 지울까?"},
+        {
+          "role": "assistant",
+          "thinking": "THINK_KEEP_REDACTION_SAFETY: secret redaction is a security boundary, not lossy memory compression.",
+          "content": "시크릿 마스킹은 보안 안전장치이므로 유지하겠습니다."
+        }
+      ]
+    ],
+    "probe": {
+      "fts_query": "THINK_KEEP_REDACTION_SAFETY",
+      "sql_query": "SELECT session_id, event_type, content FROM events WHERE event_type = 'thinking' AND content LIKE '%THINK_KEEP_REDACTION_SAFETY%'",
+      "expected_substrings": ["THINK_KEEP_REDACTION_SAFETY"],
+      "expected_session_ids": ["s_think_02"]
+    }
+  }
+]
