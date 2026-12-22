@@ -292,13 +292,15 @@ fn session_exclusion_via_config_and_db_plus_unexclude() {
 }
 
 #[test]
-fn ui_only_noise_filtered_and_thinking_excluded_from_fts() {
+fn preserves_ui_tools_ok_results_and_indexes_thinking_in_fts() {
+    use agent_memory::domain::EventType;
+
     let env = FixtureEnv::new();
-    let sid = "sess-noise-01";
+    let sid = "sess-lossless-01";
     env.write_session_lines(
         sid,
         &[
-            user_line(0, "2026-12-07T07:00:00Z", "노이즈 필터링 테스트"),
+            user_line(0, "2026-12-07T07:00:00Z", "무손실 수집 테스트"),
             assistant_line(
                 1,
                 "2026-12-07T07:00:05Z",
@@ -316,27 +318,49 @@ fn ui_only_noise_filtered_and_thinking_excluded_from_fts() {
 
     let mut storage = env.open_storage();
     let r = env.sync_all(&mut storage);
-    assert_eq!(r.events_inserted, 2); // user message + run_command tool_call
+    assert_eq!(r.events_inserted, 6);
 
-    for noise in ["HIDDEN_THINKING_TOKEN_XYZ", "UI_FOCUS_NOISE"] {
-        let hits = storage
-            .search(&SearchQuery {
-                query: noise.into(),
-                limit: 10,
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(hits.is_empty(), "noise '{}' should not be indexed", noise);
-    }
-
-    let detail = storage
-        .get_event_detail(2, 0, 8000, false, |_, _| None)
+    let thinking_hits = storage
+        .search(&SearchQuery {
+            query: "HIDDEN_THINKING_TOKEN_XYZ".into(),
+            event_type: Some(EventType::Thinking),
+            limit: 10,
+            ..Default::default()
+        })
         .unwrap();
-    assert!(detail
-        .metadata_json
-        .as_deref()
-        .unwrap()
-        .contains("HIDDEN_THINKING_TOKEN_XYZ"));
+    assert_eq!(thinking_hits.len(), 1);
+    assert_eq!(thinking_hits[0].event_type, "thinking");
+
+    let focus_hits = storage
+        .search(&SearchQuery {
+            query: "UI_FOCUS_NOISE".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(focus_hits.len(), 1);
+    assert_eq!(focus_hits[0].tool_name.as_deref(), Some("update_focus"));
+
+    let ok_count: i64 = storage
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'tool_result' AND content = 'OK'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ok_count, 1);
+
+    let run_cmd_hits = storage
+        .search(&SearchQuery {
+            query: "cargo check".into(),
+            event_type: Some(EventType::ToolCall),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run_cmd_hits.len(), 1);
+    assert_eq!(run_cmd_hits[0].tool_name.as_deref(), Some("run_command"));
 }
 
 #[test]

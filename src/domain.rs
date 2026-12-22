@@ -74,6 +74,7 @@ impl FromStr for Role {
 #[serde(rename_all = "snake_case")]
 pub enum EventType {
     Message,
+    Thinking,
     ToolCall,
     ToolResult,
 }
@@ -82,6 +83,7 @@ impl EventType {
     pub fn as_str(&self) -> &'static str {
         match self {
             EventType::Message => "message",
+            EventType::Thinking => "thinking",
             EventType::ToolCall => "tool_call",
             EventType::ToolResult => "tool_result",
         }
@@ -94,10 +96,11 @@ impl FromStr for EventType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "message" => Ok(EventType::Message),
+            "thinking" => Ok(EventType::Thinking),
             "tool_call" => Ok(EventType::ToolCall),
             "tool_result" => Ok(EventType::ToolResult),
             other => Err(anyhow!(
-                "invalid event_type '{}'; expected one of: message, tool_call, tool_result",
+                "invalid event_type '{}'; expected one of: message, thinking, tool_call, tool_result",
                 other
             )),
         }

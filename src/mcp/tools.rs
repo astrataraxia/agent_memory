@@ -113,7 +113,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "event_type": {
                         "type": "string",
-                        "enum": ["message", "tool_call", "tool_result"],
+                        "enum": ["message", "thinking", "tool_call", "tool_result"],
                         "description": "Optional event type filter."
                     },
                     "date_from": {

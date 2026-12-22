@@ -38,7 +38,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     let r1 = env.sync_all(&mut storage);
     assert_eq!(r1.files_scanned, 2);
     assert_eq!(r1.files_synced, 2);
-    assert_eq!(r1.events_inserted, 5);
+    assert_eq!(r1.events_inserted, 6);
     assert_eq!(r1.events_skipped, 0);
 
     // Sessions: parent user session + linked subagent with normalized project path.
@@ -57,7 +57,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     assert_eq!(parent.title.as_deref(), Some("OpenCode fixture session"));
     assert_eq!(parent.started_at, "2023-11-14T22:13:20Z");
     assert_eq!(parent.updated_at, "2023-11-14T22:13:25Z");
-    assert_eq!(parent.event_count, 4);
+    assert_eq!(parent.event_count, 5);
 
     let child = sessions
         .iter()
@@ -76,8 +76,18 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     assert_eq!(user_only.len(), 1);
     assert_eq!(user_only[0].session_id, "ses_parent");
 
-    // Reasonings stay in metadata outside FTS; self-memory tool calls/results are skipped.
-    assert!(search_ids(&storage, "OPENCODE_FIXTURE_THINKING").is_empty());
+    // Reasonings are indexed as dedicated thinking events; self-memory tool calls/results are skipped.
+    let thinking_hits = storage
+        .search(&SearchQuery {
+            query: "OPENCODE_FIXTURE_THINKING".into(),
+            event_type: Some(EventType::Thinking),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(thinking_hits.len(), 1);
+    assert_eq!(thinking_hits[0].source_agent, "opencode");
+    assert_eq!(thinking_hits[0].event_type, "thinking");
     assert!(search_ids(&storage, "OPENCODE_SELF_MEMORY_QUERY").is_empty());
     assert_eq!(search_ids(&storage, "OPENCODE_FIXTURE_USER").len(), 1);
     assert_eq!(search_ids(&storage, "OPENCODE_FIXTURE_CHILD").len(), 1);
@@ -98,7 +108,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     assert_eq!(tool_call.source_agent, "opencode");
     assert_eq!(tool_call.tool_name.as_deref(), Some("shell"));
     let metadata = tool_call.metadata_json.as_deref().unwrap();
-    assert!(metadata.contains("OPENCODE_FIXTURE_THINKING"));
+    assert!(!metadata.contains("OPENCODE_FIXTURE_THINKING"));
     assert!(metadata.contains("opencode/fixture-model"));
     assert!(metadata.contains("\"input_tokens\":120"));
     assert!(metadata.contains("\"cache_read_tokens\":10"));
@@ -157,10 +167,10 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     let r2 = env.sync_all(&mut storage);
     assert_eq!(r2.files_synced, 1);
     assert_eq!(r2.events_inserted, 1);
-    assert_eq!(r2.events_skipped, 3);
+    assert_eq!(r2.events_skipped, 4);
     assert!(search_ids(&storage, "OPENCODE_FIXTURE_ASSISTANT").is_empty());
     assert_eq!(search_ids(&storage, "OPENCODE_FIXTURE_UPDATED").len(), 1);
-    assert_eq!(storage.stats().unwrap().event_count, 5);
+    assert_eq!(storage.stats().unwrap().event_count, 6);
 
     // Cursor fingerprint makes an unchanged resync a no-op.
     let r3 = env.sync_all(&mut storage);
@@ -218,7 +228,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     );
     assert!(search_ids(&storage, "OPENCODE_INTERNAL_NOTICE_NOISE").is_empty());
     assert!(search_ids(&storage, "OPENCODE_FIXTURE_UPDATED").is_empty());
-    assert_eq!(storage.stats().unwrap().event_count, 4);
+    assert_eq!(storage.stats().unwrap().event_count, 5);
 
     // FTS5 integrity check passes after updates and orphan pruning.
     storage
