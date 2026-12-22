@@ -36,13 +36,6 @@ impl Config {
     pub fn load(
         db_override: Option<PathBuf>,
         antigravity_override: Option<PathBuf>,
-    ) -> Result<Self> {
-        Self::load_with_opencode(db_override, antigravity_override, None)
-    }
-
-    pub fn load_with_opencode(
-        db_override: Option<PathBuf>,
-        antigravity_override: Option<PathBuf>,
         opencode_override: Option<PathBuf>,
     ) -> Result<Self> {
         Self::load_with_env_and_opencode(
@@ -164,13 +157,6 @@ pub fn default_db_path() -> PathBuf {
     }
 }
 
-pub fn default_config_path() -> Option<PathBuf> {
-    if let Some(p) = env::var_os("AGENT_MEMORY_CONFIG") {
-        return Some(PathBuf::from(p));
-    }
-    default_config_path_without_env()
-}
-
 fn default_config_path_without_env() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("agent-memory").join("config.toml"))
 }
@@ -278,7 +264,6 @@ exclude_sessions = ["s1"]
 
         let cfg_path = f.path().to_string_lossy().into_owned();
 
-        // 1. File values used when env/CLI absent
         let env_file: HashMap<&str, String> =
             HashMap::from([("AGENT_MEMORY_CONFIG", cfg_path.clone())]);
         let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
@@ -290,7 +275,6 @@ exclude_sessions = ["s1"]
         assert!(!c1.redact_secrets);
         assert!(c1.exclude_sessions.contains("s1"));
 
-        // 2. Env overrides file; invalid numbers fall back to file
         let env_override: HashMap<&str, String> = HashMap::from([
             ("AGENT_MEMORY_CONFIG", cfg_path.clone()),
             ("AGENT_MEMORY_DB", "env_db.sqlite".into()),
@@ -308,7 +292,6 @@ exclude_sessions = ["s1"]
         assert_eq!(c2.lazy_sync_budget_ms, 4500);
         assert!(c2.redact_secrets);
 
-        // 3. CLI overrides env; redact_secrets false variants ("0", "false", "no")
         for falsy in ["0", "FALSE", "no"] {
             let env_falsy: HashMap<&str, String> = HashMap::from([
                 ("AGENT_MEMORY_CONFIG", "non_existent_cfg_999.toml".into()),
@@ -330,7 +313,6 @@ exclude_sessions = ["s1"]
             assert!(!c3.redact_secrets, "expected false for '{}'", falsy);
         }
 
-        // 4. Default paths when no CLI/env/file
         let env_missing: HashMap<&str, String> =
             HashMap::from([("AGENT_MEMORY_CONFIG", "non_existent_cfg_999.toml".into())]);
         let c4 = Config::load_with_env(None, None, |k| env_missing.get(k).cloned()).unwrap();

@@ -1,6 +1,6 @@
 mod common;
 
-use agent_memory::domain::{EventType, Role, SearchQuery, SortOrder};
+use agent_memory::domain::{EventType, ListSessionsQuery, Role, SearchQuery, SortOrder};
 use common::{assistant_line, tool_result_line, user_line, FixtureEnv};
 use serde_json::json;
 
@@ -264,22 +264,26 @@ fn multi_session_filters_date_range_project_role_and_sort_order() {
     assert_eq!(alpha_hits.len(), 1);
     assert_eq!(alpha_hits[0].session_id, "sess-nov");
 
-    // Role & event_type & session_id filters
     let assistant_hits = storage
         .search(&SearchQuery {
             query: "공통키워드".into(),
             role: Some(Role::Assistant),
             event_type: Some(EventType::Message),
-            session_id: Some("sess-dec-7".into()),
+            session_ids: Some(vec!["sess-dec-7".into()]),
             limit: 10,
             ..Default::default()
         })
         .unwrap();
     assert_eq!(assistant_hits.len(), 1);
-    assert_eq!(assistant_hits[0].role, "assistant");
+    assert_eq!(assistant_hits[0].role, Role::Assistant);
 
-    // list_recent_sessions ordered by updated_at DESC
-    let recent = storage.list_recent_sessions(None, None, false, 10).unwrap();
+    let recent = storage
+        .list_sessions(&ListSessionsQuery {
+            include_subagents: false,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(recent.len(), 3);
     assert_eq!(recent[0].session_id, "sess-dec-7");
     assert_eq!(recent[2].session_id, "sess-nov");
@@ -309,7 +313,13 @@ fn crlf_bare_cr_cross_os_paths_and_angle_brackets_preserved() {
     let mut storage = env.open_storage();
     env.sync_all(&mut storage);
 
-    let sessions = storage.list_recent_sessions(None, None, false, 10).unwrap();
+    let sessions = storage
+        .list_sessions(&ListSessionsQuery {
+            include_subagents: false,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(sessions.len(), 1);
     let title = sessions[0].title.as_deref().unwrap();
     assert!(!title.contains('\r'));
@@ -329,7 +339,7 @@ fn crlf_bare_cr_cross_os_paths_and_angle_brackets_preserved() {
         .unwrap();
     assert_eq!(angle_hits.len(), 1);
     let detail = storage
-        .get_event_detail(angle_hits[0].event_id, 0, 4000, false, |_, _| None)
+        .get_event_detail(angle_hits[0].event_id, 0, 4000, false, |_, _, _| None)
         .unwrap();
     assert!(detail.content.contains("</USER_REQUEST>"));
     assert!(detail.content.contains("a < b && c > d"));
@@ -446,8 +456,8 @@ fn max_per_session_prevents_saturation_and_boosts_conversation_messages() {
         })
         .unwrap();
     assert_eq!(boost_hits.len(), 2);
-    assert_eq!(boost_hits[0].event_type, "message");
-    assert_eq!(boost_hits[1].event_type, "tool_result");
+    assert_eq!(boost_hits[0].event_type, EventType::Message);
+    assert_eq!(boost_hits[1].event_type, EventType::ToolResult);
     assert!(
         boost_hits[0].score > boost_hits[1].score,
         "message score {} should strictly exceed tool_result score {}",
@@ -793,7 +803,7 @@ fn search_edge_boundaries_date_inversion_project_override_and_offset_overflow() 
 
     // get_event_detail with offset beyond total_chars returns empty slice cleanly
     let detail = storage
-        .get_event_detail(hard[0].event_id, 99_999, 1000, false, |_, _| None)
+        .get_event_detail(hard[0].event_id, 99_999, 1000, false, |_, _, _| None)
         .unwrap();
     assert!(detail.content.is_empty());
     assert_eq!(detail.returned_chars, 0);
@@ -845,4 +855,57 @@ fn search_and_sessions_support_session_ids_date_range_and_offset() {
         .unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, "sess-p1");
+}
+
+#[test]
+fn max_per_session_never_starves_rare_session_and_mixed_or_keeps_short_tokens() {
+    let env = FixtureEnv::new();
+    let noisy_lines: Vec<String> = (0..70)
+        .map(|i| {
+            user_line(
+                i,
+                &format!("2026-12-15T00:{:02}:{:02}Z", i / 60, i % 60),
+                &format!("STARVE_TOKEN noisy event {} {}", i, "X".repeat(200)),
+            )
+        })
+        .collect();
+    env.write_session_lines("sess-noisy", &noisy_lines);
+    env.write_session_lines(
+        "sess-other",
+        &[user_line(
+            0,
+            "2026-12-01T00:00:00Z",
+            "STARVE_TOKEN rare session 락 키",
+        )],
+    );
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    let hits = storage
+        .search(&SearchQuery {
+            query: "STARVE_TOKEN".into(),
+            max_per_session: Some(2),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    let sessions: std::collections::BTreeSet<&str> =
+        hits.iter().map(|h| h.session_id.as_str()).collect();
+    assert!(
+        sessions.contains("sess-noisy") && sessions.contains("sess-other"),
+        "expected both sessions, got {:?}",
+        sessions
+    );
+
+    let mixed_or = storage
+        .search_with_meta(&SearchQuery {
+            query: "존재하지않는단어 락 키".into(),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(mixed_or.relaxed_or);
+    assert_eq!(mixed_or.hits.len(), 1);
+    assert_eq!(mixed_or.hits[0].session_id, "sess-other");
 }

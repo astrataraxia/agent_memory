@@ -1,6 +1,6 @@
 mod common;
 
-use agent_memory::domain::{EventType, SearchQuery, SessionKind};
+use agent_memory::domain::{EventType, ListSessionsQuery, SearchQuery, SessionKind};
 use agent_memory::ingest;
 use common::FixtureEnv;
 use rusqlite::{params, Connection};
@@ -43,7 +43,12 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
 
     // Sessions: parent user session + linked subagent with normalized project path.
     let sessions = storage
-        .list_recent_sessions(None, Some("opencode"), true, 10)
+        .list_sessions(&ListSessionsQuery {
+            source_agent: Some("opencode".into()),
+            include_subagents: true,
+            limit: 10,
+            ..Default::default()
+        })
         .unwrap();
     assert_eq!(sessions.len(), 2);
     let parent = sessions
@@ -71,7 +76,12 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     );
 
     let user_only = storage
-        .list_recent_sessions(None, Some("opencode"), false, 10)
+        .list_sessions(&ListSessionsQuery {
+            source_agent: Some("opencode".into()),
+            include_subagents: false,
+            limit: 10,
+            ..Default::default()
+        })
         .unwrap();
     assert_eq!(user_only.len(), 1);
     assert_eq!(user_only[0].session_id, "ses_parent");
@@ -87,7 +97,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
         .unwrap();
     assert_eq!(thinking_hits.len(), 1);
     assert_eq!(thinking_hits[0].source_agent, "opencode");
-    assert_eq!(thinking_hits[0].event_type, "thinking");
+    assert_eq!(thinking_hits[0].event_type, EventType::Thinking);
     assert!(search_ids(&storage, "OPENCODE_SELF_MEMORY_QUERY").is_empty());
     assert_eq!(search_ids(&storage, "OPENCODE_FIXTURE_USER").len(), 1);
     assert_eq!(search_ids(&storage, "OPENCODE_FIXTURE_CHILD").len(), 1);
@@ -103,7 +113,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
         .unwrap();
     assert_eq!(tool_call_hits.len(), 1);
     let tool_call = storage
-        .get_event_detail(tool_call_hits[0].event_id, 0, 8_000, false, |_, _| None)
+        .get_event_detail(tool_call_hits[0].event_id, 0, 8_000, false, |_, _, _| None)
         .unwrap();
     assert_eq!(tool_call.source_agent, "opencode");
     assert_eq!(tool_call.tool_name.as_deref(), Some("shell"));
@@ -120,7 +130,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     let tool_event_id = tail_hits[0];
 
     let db_only = storage
-        .get_event_detail(tool_event_id, 0, 64_000, false, |_, _| None)
+        .get_event_detail(tool_event_id, 0, 64_000, false, |_, _, _| None)
         .unwrap();
     assert!(db_only.truncated_in_db);
     assert!(!db_only.loaded_from_source);
@@ -134,7 +144,7 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
 
     let redact = env.cfg.redact_secrets;
     let full = storage
-        .get_event_detail_with_offset(tool_event_id, 0, 64_000, true, |file, byte_offset, line| {
+        .get_event_detail(tool_event_id, 0, 64_000, true, |file, byte_offset, line| {
             ingest::read_raw_content_from_source(file, byte_offset, line, redact)
         })
         .unwrap();
@@ -216,7 +226,12 @@ fn opencode_sqlite_ingest_metadata_filtering_and_mutable_updates() {
     assert_eq!(r4.files_synced, 2);
 
     let updated_sessions = storage
-        .list_recent_sessions(None, Some("opencode"), true, 10)
+        .list_sessions(&ListSessionsQuery {
+            source_agent: Some("opencode".into()),
+            include_subagents: true,
+            limit: 10,
+            ..Default::default()
+        })
         .unwrap();
     let updated_child = updated_sessions
         .iter()
@@ -248,4 +263,65 @@ fn opencode_missing_database_is_a_noop() {
     assert_eq!(report.files_scanned, 0);
     assert_eq!(report.files_synced, 0);
     assert_eq!(report.events_inserted, 0);
+}
+
+#[test]
+fn opencode_redacts_session_title_and_keeps_thinking_metadata_with_self_memory_tool() {
+    let env = FixtureEnv::new();
+    fs::create_dir_all(&env.opencode_home).unwrap();
+    let conn = Connection::open(env.opencode_db_path()).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, project_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, ordinal INTEGER, type TEXT, time_updated INTEGER, data TEXT);
+        INSERT INTO session_v2 VALUES ('oc_meta', NULL, NULL, '/work/app', 'Debug sk-proj-abcdefghijklmnopqrstuvwxyz123456 token', 1700000000000, 1700000001000);
+        INSERT INTO session_message VALUES ('m1', 'oc_meta', 'assistant', 0, 1700000000000, 1700000000000, '{"model":"anthropic/claude-4","tokens":{"input":150,"output":40}}');
+        INSERT INTO session_part VALUES ('p0', 'oc_meta', 'm1', 0, 'reasoning', 1700000000000, '{"text":"Let me check memory first"}');
+        INSERT INTO session_part VALUES ('p1', 'oc_meta', 'm1', 1, 'tool', 1700000000000, '{"name":"search_memory","state":{"input":{"query":"foo"},"output":"bar"}}');
+        INSERT INTO session_part VALUES ('p2', 'oc_meta', 'm1', 2, 'tool', 1700000000000, '{"name":"cache_recall","state":{"input":{"k":"KEEP_CACHE_RECALL"},"output":"ok"}}');
+        "#,
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    let sessions = storage
+        .list_sessions(&ListSessionsQuery {
+            source_agent: Some("opencode".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    let title = sessions[0].title.as_deref().unwrap();
+    assert!(!title.contains("sk-proj-abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(title.contains("[REDACTED_API_KEY]"));
+
+    assert_eq!(search_ids(&storage, "KEEP_CACHE_RECALL").len(), 1);
+
+    let conn2 = Connection::open(env.opencode_db_path()).unwrap();
+    conn2
+        .execute_batch(
+            r#"
+            INSERT INTO session_v2 VALUES ('oc_only_self', NULL, NULL, '/work/app', 'Only self', 1700000000000, 1700000002000);
+            INSERT INTO session_message VALUES ('m2', 'oc_only_self', 'assistant', 0, 1700000000000, 1700000000000, '{"model":"anthropic/claude-4","tokens":{"input":99,"output":12}}');
+            INSERT INTO session_part VALUES ('p20', 'oc_only_self', 'm2', 0, 'reasoning', 1700000000000, '{"text":"ONLY_SELF_THINKING"}');
+            INSERT INTO session_part VALUES ('p21', 'oc_only_self', 'm2', 1, 'tool', 1700000000000, '{"name":"search_memory","state":{"input":{"query":"foo"},"output":"bar"}}');
+            "#,
+        )
+        .unwrap();
+    drop(conn2);
+
+    env.sync_all(&mut storage);
+    let hits = search_ids(&storage, "ONLY_SELF_THINKING");
+    assert_eq!(hits.len(), 1);
+    let detail = storage
+        .get_event_detail(hits[0], 0, 8_000, false, |_, _, _| None)
+        .unwrap();
+    let meta = detail.metadata_json.as_deref().unwrap();
+    assert!(meta.contains("anthropic/claude-4"));
+    assert!(meta.contains("\"input_tokens\":99"));
 }

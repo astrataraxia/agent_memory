@@ -1,12 +1,11 @@
 use crate::config::Config;
 use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
-use crate::ingest::normalize::{
-    extract_outer_envelope, extract_project_dir_cross_os, normalize_newlines,
-    parse_subagent_system_message, sanitize_single_line,
+use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
+use crate::ingest::{
+    derive_session_title, is_self_memory_result, is_self_memory_tool, maybe_redact, DiscoveredFile,
+    ParseOutcome,
 };
-use crate::ingest::redact::redact_secrets;
-use crate::ingest::truncate::{floor_char_boundary, strip_base64_noise, truncate_head_tail};
-use crate::ingest::{DiscoveredFile, IngestAdapter, ParseOutcome};
+use crate::text::{extract_project_dir_cross_os, normalize_newlines};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -14,13 +13,11 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const SELF_MEMORY_TOOLS: &[&str] = &[
-    "search_memory",
-    "get_session_context",
-    "get_event_detail",
-    "list_recent_sessions",
-    "query_sql",
-];
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubagentMeta {
+    parent_session_id: String,
+    brief: String,
+}
 
 pub struct AntigravityAdapter {
     antigravity_home: PathBuf,
@@ -30,49 +27,12 @@ impl AntigravityAdapter {
     pub fn new(antigravity_home: PathBuf) -> Self {
         Self { antigravity_home }
     }
-}
 
-#[derive(Debug, Deserialize)]
-struct RawTranscriptLine {
-    #[serde(default)]
-    step_index: Option<i64>,
-    #[serde(default)]
-    source: Option<String>,
-    #[serde(rename = "type", default)]
-    step_type: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    created_at: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    input_tokens: Option<i64>,
-    #[serde(default)]
-    cache_read_tokens: Option<i64>,
-    #[serde(default)]
-    output_tokens: Option<i64>,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    thinking: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<RawToolCall>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawToolCall {
-    name: String,
-    #[serde(default)]
-    args: Value,
-}
-
-impl IngestAdapter for AntigravityAdapter {
-    fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         "antigravity"
     }
 
-    fn discover_files(&self) -> Vec<DiscoveredFile> {
+    pub fn discover_files(&self) -> Vec<DiscoveredFile> {
         let brain_dir = self.antigravity_home.join("brain");
         let Ok(entries) = fs::read_dir(&brain_dir) else {
             return Vec::new();
@@ -126,7 +86,7 @@ impl IngestAdapter for AntigravityAdapter {
         discovered
     }
 
-    fn parse_line(
+    pub fn parse_line(
         &self,
         file: &DiscoveredFile,
         line_number: u64,
@@ -192,10 +152,9 @@ impl IngestAdapter for AntigravityAdapter {
                     .content
                     .as_deref()
                     .is_some_and(|raw| !normalize_newlines(raw).trim().is_empty());
-                let has_kept_tool_call = record
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| calls.iter().any(|c| !is_self_memory_tool(c)));
+                let has_kept_tool_call = record.tool_calls.as_ref().is_some_and(|calls| {
+                    calls.iter().any(|c| !is_self_memory_tool(&c.name, &c.args))
+                });
 
                 if let Some(raw_thinking) = record.thinking.as_deref() {
                     let norm_thinking = normalize_newlines(raw_thinking);
@@ -261,7 +220,7 @@ impl IngestAdapter for AntigravityAdapter {
 
                 if let Some(calls) = record.tool_calls.as_ref() {
                     for (idx, call) in calls.iter().enumerate() {
-                        if is_self_memory_tool(call) {
+                        if is_self_memory_tool(&call.name, &call.args) {
                             continue;
                         }
                         if inferred_project.is_none() {
@@ -305,12 +264,12 @@ impl IngestAdapter for AntigravityAdapter {
                         if let Some(sub_meta) = parse_subagent_system_message(&norm_raw) {
                             inferred_kind = Some(SessionKind::Subagent);
                             inferred_parent = Some(sub_meta.parent_session_id);
-                            let sub_title = derive_session_title(&sub_meta.brief);
+                            let no_b64 = strip_base64_noise(&sub_meta.brief);
+                            let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
+                            let sub_title = derive_session_title(&redacted);
                             if !sub_title.is_empty() {
                                 inferred_title = Some(format!("[subagent] {}", sub_title));
                             }
-                            let no_b64 = strip_base64_noise(&sub_meta.brief);
-                            let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
                             let original_size = redacted.len() as i64;
                             let (final_content, was_truncated) =
                                 truncate_head_tail(&redacted, cfg.max_tool_result_bytes);
@@ -409,6 +368,41 @@ impl IngestAdapter for AntigravityAdapter {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct RawTranscriptLine {
+    #[serde(default)]
+    step_index: Option<i64>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(rename = "type", default)]
+    step_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    cache_read_tokens: Option<i64>,
+    #[serde(default)]
+    output_tokens: Option<i64>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<RawToolCall>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawToolCall {
+    name: String,
+    #[serde(default)]
+    args: Value,
+}
+
 /// Reads the full untruncated content field from an original Antigravity JSONL file.
 /// Uses O(1) byte-offset seek when `byte_offset` is available, falling back to `line_number` scan.
 pub fn read_raw_content_at_offset_or_line(
@@ -478,72 +472,60 @@ fn extract_raw_content_from_line(line: &str, redact: bool) -> Option<String> {
     Some(maybe_redact(&no_b64, redact))
 }
 
-fn maybe_redact(text: &str, enabled: bool) -> String {
-    if enabled {
-        redact_secrets(text)
-    } else {
-        text.to_string()
-    }
-}
-
-fn is_self_memory_tool(call: &RawToolCall) -> bool {
-    let lower = call.name.to_ascii_lowercase();
-    for tool in SELF_MEMORY_TOOLS {
-        if lower == *tool
-            || lower.ends_with(&format!("::{}", tool))
-            || lower.ends_with(&format!("__{}", tool))
-            || lower.ends_with(&format!(":{}", tool))
-            || lower.ends_with(&format!("/{}", tool))
-        {
-            return true;
-        }
-    }
-
-    if lower == "call_mcp_tool" {
-        if let Some(obj) = call.args.as_object() {
-            for key in ["ServerName", "server_name", "server"] {
-                if let Some(val) = obj.get(key).and_then(Value::as_str) {
-                    if val.trim().to_ascii_lowercase().replace('-', "_") == "agent_memory" {
-                        return true;
-                    }
-                }
-            }
-            for key in ["ToolName", "tool_name", "tool"] {
-                if let Some(val) = obj.get(key).and_then(Value::as_str) {
-                    let norm = val.trim().to_ascii_lowercase();
-                    if SELF_MEMORY_TOOLS.contains(&norm.as_str()) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    false
-}
-
-fn is_self_memory_result(stripped: &str) -> bool {
-    if stripped.contains("<<agent-memory-data ") || stripped.contains("[UNTRUSTED HISTORICAL DATA:")
-    {
-        return true;
-    }
-
-    let trimmed = stripped.trim_start();
-    trimmed.starts_with('{')
-        && ((trimmed.contains("\"anchor_event_id\"")
-            && trimmed.contains("\"truncated_by_budget\""))
-            || (trimmed.contains("\"loaded_from_source\"")
-                && trimmed.contains("\"truncated_in_db\""))
-            || (trimmed.contains("\"budget_reached\"")
-                && trimmed.contains("\"sync\"")
-                && (trimmed.contains("\"hits\"")
-                    || trimmed.contains("\"sessions\"")
-                    || (trimmed.contains("\"columns\"") && trimmed.contains("\"row_count\"")))))
-}
-
 fn extract_user_request(raw: &str) -> String {
     extract_outer_envelope(raw, "<USER_REQUEST>", "</USER_REQUEST>")
         .unwrap_or_else(|| normalize_newlines(raw).trim().to_string())
+}
+
+fn extract_outer_envelope(raw: &str, open_tag: &str, close_tag: &str) -> Option<String> {
+    let normalized = normalize_newlines(raw);
+    let trimmed = normalized.trim();
+    let after_open = trimmed.strip_prefix(open_tag)?;
+    let close_idx = after_open.rfind(close_tag)?;
+    Some(after_open[..close_idx].trim().to_string())
+}
+
+/// Parses an Antigravity subagent startup `SYSTEM_MESSAGE` to extract `parent_session_id` and brief.
+/// Distinguishes subagent dispatches (`sender=<session_uuid>`) from background task notifications
+/// (`sender=<session_uuid>/task-52` or `sender=system`).
+fn parse_subagent_system_message(raw: &str) -> Option<SubagentMeta> {
+    let normalized = normalize_newlines(raw);
+    let open = "<SYSTEM_MESSAGE>";
+    let close = "</SYSTEM_MESSAGE>";
+    let start = normalized.find(open)?;
+    let after_open = &normalized[start + open.len()..];
+    let end = after_open.rfind(close)?;
+    let inner = after_open[..end].trim();
+
+    let msg_line = inner
+        .lines()
+        .find(|l| l.trim_start().starts_with("[Message]"))
+        .unwrap_or(inner);
+
+    let sender_idx = msg_line.find("sender=")?;
+    let after_sender = &msg_line[sender_idx + "sender=".len()..];
+    let sender = after_sender.split_whitespace().next().unwrap_or("").trim();
+
+    if sender.is_empty() || sender.eq_ignore_ascii_case("system") || sender.contains('/') {
+        return None;
+    }
+
+    let brief = if let Some(content_rel) = after_sender.find("content=") {
+        after_sender[content_rel + "content=".len()..]
+            .trim()
+            .to_string()
+    } else {
+        inner.to_string()
+    };
+
+    if brief.is_empty() {
+        return None;
+    }
+
+    Some(SubagentMeta {
+        parent_session_id: sender.to_string(),
+        brief,
+    })
 }
 
 fn strip_tool_timestamps(raw: &str) -> String {
@@ -558,25 +540,6 @@ fn strip_tool_timestamps(raw: &str) -> String {
         }
     }
     lines.collect::<Vec<_>>().join("\n")
-}
-
-fn derive_session_title(user_text: &str) -> String {
-    let norm = normalize_newlines(user_text);
-    let first_line = norm
-        .lines()
-        .map(sanitize_single_line)
-        .find(|l| !l.is_empty())
-        .unwrap_or_else(|| sanitize_single_line(&norm));
-    let cleaned = first_line
-        .trim_matches(|c| matches!(c, '#' | '*' | '`' | ' '))
-        .trim();
-    let max_bytes = 120;
-    if cleaned.len() <= max_bytes {
-        cleaned.to_string()
-    } else {
-        let end = floor_char_boundary(cleaned, max_bytes);
-        format!("{}…", &cleaned[..end])
-    }
 }
 
 fn infer_project_path_from_args(args: &Value) -> Option<String> {
@@ -696,6 +659,30 @@ mod tests {
             .find(|f| f.session_id == "conv-compact")
             .unwrap();
         assert!(compact.file_path.ends_with("transcript.jsonl"));
+    }
+
+    #[test]
+    fn outer_envelope_preserves_inner_literal_closing_tag_and_angles() {
+        let raw = "<USER_REQUEST>\n본문에 </USER_REQUEST> 와 a < b && c > d 및 C:\\dir\\file 포함\r\n</USER_REQUEST>";
+        let inner = extract_outer_envelope(raw, "<USER_REQUEST>", "</USER_REQUEST>").unwrap();
+        assert_eq!(
+            inner,
+            "본문에 </USER_REQUEST> 와 a < b && c > d 및 C:\\dir\\file 포함"
+        );
+    }
+
+    #[test]
+    fn parses_subagent_system_message_and_ignores_task_notifications() {
+        let subagent = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:58:05Z sender=3f76f02a-6b39-49ed-aaf2-dac962aa7507 priority=MESSAGE_PRIORITY_HIGH content=Read ALL lines of `C:\\repo\\file.md`\n</SYSTEM_MESSAGE>";
+        let meta = parse_subagent_system_message(subagent).unwrap();
+        assert_eq!(
+            meta.parent_session_id,
+            "3f76f02a-6b39-49ed-aaf2-dac962aa7507"
+        );
+        assert!(meta.brief.starts_with("Read ALL lines of"));
+
+        let task_notif = "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T06:08:05Z sender=9e4b4597-dacf-4f2a-bdd4-64cff4ac6b1c/task-52 priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>";
+        assert!(parse_subagent_system_message(task_notif).is_none());
     }
 
     #[test]

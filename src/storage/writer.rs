@@ -84,16 +84,6 @@ impl Storage {
         self.write_batch_internal(Some(session), events, Some(cursor), true, true)
     }
 
-    /// Writes a batch, updating existing events when their `external_id` matches.
-    pub fn write_batch_replace(
-        &mut self,
-        session: Option<&SessionRecord>,
-        events: &[EventInput],
-        cursor: Option<&CursorRecord>,
-    ) -> Result<BatchWriteResult> {
-        self.write_batch_internal(session, events, cursor, true, false)
-    }
-
     fn write_batch_internal(
         &mut self,
         session: Option<&SessionRecord>,

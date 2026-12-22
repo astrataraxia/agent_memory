@@ -7,6 +7,7 @@ use agent_memory::ingest;
 use agent_memory::mcp;
 use agent_memory::report::{build_report, render_html, ReportOptions};
 use agent_memory::storage::Storage;
+use agent_memory::text::short_id;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -239,9 +240,22 @@ enum Commands {
     },
 }
 
+fn run_lazy_sync(storage: &mut Storage, cfg: &Config) -> Result<()> {
+    if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
+        let adapters = ingest::default_adapters(cfg);
+        let _ = ingest::sync_all(
+            storage,
+            &adapters,
+            cfg,
+            Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
+        )?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = Config::load_with_opencode(cli.db, cli.antigravity_home, cli.opencode_home)?;
+    let cfg = Config::load(cli.db, cli.antigravity_home, cli.opencode_home)?;
 
     match cli.command {
         Commands::Mcp => mcp::run_stdio_server(cfg),
@@ -303,15 +317,7 @@ fn main() -> Result<()> {
         } => {
             let mut storage = Storage::open(&cfg.db_path)?;
             if !no_sync {
-                if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
-                    let adapters = ingest::default_adapters(&cfg);
-                    let _ = ingest::sync_all(
-                        &mut storage,
-                        &adapters,
-                        &cfg,
-                        Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
-                    )?;
-                }
+                run_lazy_sync(&mut storage, &cfg)?;
             }
 
             let parsed_role = role.as_deref().map(str::parse::<Role>).transpose()?;
@@ -320,14 +326,20 @@ fn main() -> Result<()> {
                 .map(str::parse::<EventType>)
                 .transpose()?;
 
+            let merged_session_ids = match (session, session_ids.is_empty()) {
+                (Some(s), true) => Some(vec![s]),
+                (Some(s), false) => Some(session_ids.into_iter().filter(|id| id == &s).collect()),
+                (None, false) => Some(session_ids),
+                (None, true) => None,
+            };
+
             let t0 = Instant::now();
             let search_res = storage.search_with_meta(&SearchQuery {
                 query: query.clone(),
                 source_agent: agent,
                 project,
                 boost_project: None,
-                session_id: session,
-                session_ids: (!session_ids.is_empty()).then_some(session_ids),
+                session_ids: merged_session_ids,
                 role: parsed_role,
                 event_type: parsed_event_type,
                 date_from: from,
@@ -352,8 +364,7 @@ fn main() -> Result<()> {
                     "cli",
                     CLI_TOOL_SEARCH,
                     &query,
-                    &search_res.hits,
-                    search_res.relaxed_or,
+                    &search_res,
                     elapsed_ms,
                 );
             }
@@ -445,7 +456,7 @@ fn main() -> Result<()> {
             let storage = Storage::open(&cfg.db_path)?;
             let redact = cfg.redact_secrets;
             let t0 = Instant::now();
-            let detail = storage.get_event_detail_with_offset(
+            let detail = storage.get_event_detail(
                 event_id,
                 offset,
                 limit,
@@ -501,15 +512,7 @@ fn main() -> Result<()> {
         } => {
             let mut storage = Storage::open(&cfg.db_path)?;
             if !no_sync {
-                if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
-                    let adapters = ingest::default_adapters(&cfg);
-                    let _ = ingest::sync_all(
-                        &mut storage,
-                        &adapters,
-                        &cfg,
-                        Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
-                    )?;
-                }
+                run_lazy_sync(&mut storage, &cfg)?;
             }
 
             let t0 = Instant::now();
@@ -567,15 +570,7 @@ fn main() -> Result<()> {
         } => {
             let mut storage = Storage::open(&cfg.db_path)?;
             if !no_sync {
-                if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
-                    let adapters = ingest::default_adapters(&cfg);
-                    let _ = ingest::sync_all(
-                        &mut storage,
-                        &adapters,
-                        &cfg,
-                        Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
-                    )?;
-                }
+                run_lazy_sync(&mut storage, &cfg)?;
             }
 
             let t0 = Instant::now();
@@ -776,8 +771,4 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
-}
-
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
 }

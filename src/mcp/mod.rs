@@ -40,9 +40,7 @@ pub fn run_stdio_server(cfg: Config) -> Result<()> {
                         eprintln!("[agent-memory] background storage open error: {}", err);
                     }
                 },
-                Ok(None) => {
-                    // Another process already holds the sync lock; skip redundant background catch-up.
-                }
+                Ok(None) => {}
                 Err(err) => {
                     eprintln!("[agent-memory] background sync lock error: {}", err);
                 }

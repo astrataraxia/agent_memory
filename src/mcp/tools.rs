@@ -8,7 +8,7 @@ use crate::ingest;
 use crate::mcp::format::{
     format_context_compact, format_detail_compact, format_details_batch_compact,
     format_search_compact, format_sessions_compact, format_sql_compact, frame_untrusted,
-    BatchDetailItem,
+    BatchDetailItem, SyncStatus,
 };
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
@@ -362,20 +362,9 @@ fn parse_response_format(args: &Value) -> Result<ResponseFormat> {
     }
 }
 
-pub fn call_tool(storage: &mut Storage, cfg: &Config, name: &str, args: &Value) -> Result<Value> {
-    let coordinator = SyncCoordinator::new(false);
-    call_tool_with_coordinator(storage, cfg, &coordinator, name, args)
-}
-
-pub fn call_tool_with_coordinator(
-    storage: &mut Storage,
-    cfg: &Config,
-    coordinator: &SyncCoordinator,
-    name: &str,
-    args: &Value,
-) -> Result<Value> {
-    let (_, value) = execute_tool(storage, cfg, coordinator, name, args, false)?;
-    Ok(value)
+enum ToolOutput {
+    Compact(String),
+    Json(Value),
 }
 
 pub fn call_tool_formatted_with_coordinator(
@@ -386,17 +375,16 @@ pub fn call_tool_formatted_with_coordinator(
     args: &Value,
 ) -> Result<String> {
     let format = parse_response_format(args)?;
-    let (compact_text, json_value) = execute_tool(
+    match execute_tool(
         storage,
         cfg,
         coordinator,
         name,
         args,
         format == ResponseFormat::Compact,
-    )?;
-    match format {
-        ResponseFormat::Compact => Ok(frame_untrusted(&compact_text)),
-        ResponseFormat::Json => Ok(serde_json::to_string(&json_value)?),
+    )? {
+        ToolOutput::Compact(text) => Ok(frame_untrusted(&text)),
+        ToolOutput::Json(value) => Ok(serde_json::to_string(&value)?),
     }
 }
 
@@ -407,30 +395,25 @@ fn execute_tool(
     name: &str,
     args: &Value,
     render_compact: bool,
-) -> Result<(String, Value)> {
+) -> Result<ToolOutput> {
     let budget = Duration::from_millis(cfg.lazy_sync_budget_ms);
     let sync_status = if coordinator.wait_if_running(budget) {
-        json!({
-            "sync_in_progress": true,
-            "note": "Startup background catch-up sync is still finishing; serving newest synced records from SQLite WAL."
-        })
+        SyncStatus::InProgress(
+            "Startup background catch-up sync is still finishing; serving newest synced records from SQLite WAL.",
+        )
     } else if coordinator.synced_within(SYNC_COOLDOWN) {
-        json!({
-            "synced_recently": true,
-            "budget_reached": false
-        })
+        SyncStatus::SyncedRecently
     } else {
         match ingest::try_acquire_sync_lock(&cfg.db_path)? {
             Some(_lock) => {
                 let adapters = ingest::default_adapters(cfg);
                 let report = ingest::sync_all(storage, &adapters, cfg, Some(budget))?;
                 coordinator.record_sync_now();
-                sync_meta(&report)
+                SyncStatus::Completed(report)
             }
-            None => json!({
-                "sync_in_progress": true,
-                "note": "Another agent-memory process is currently syncing; serving newest committed records from SQLite WAL."
-            }),
+            None => SyncStatus::InProgress(
+                "Another agent-memory process is currently syncing; serving newest committed records from SQLite WAL.",
+            ),
         }
     };
 
@@ -442,9 +425,9 @@ fn execute_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("missing required string argument 'query'"))?;
 
-            let sort = match args.get("sort").and_then(Value::as_str) {
-                Some("recent") => SortOrder::Recent,
-                _ => SortOrder::Relevance,
+            let sort = match opt_str(args, "sort") {
+                None => SortOrder::Relevance,
+                Some(s) => s.parse::<SortOrder>()?,
             };
 
             let role = opt_str(args, "role")
@@ -454,14 +437,16 @@ fn execute_tool(
                 .map(|s| s.parse::<EventType>())
                 .transpose()?;
 
-            let session_ids = opt_str_vec(args, "session_ids")?;
+            let session_ids = merge_session_filters(
+                opt_str(args, "session_id"),
+                opt_str_vec(args, "session_ids")?,
+            );
             let q = SearchQuery {
                 query: query_str.to_string(),
                 source_agent: opt_str(args, "source_agent"),
                 project: opt_str(args, "project"),
                 boost_project: opt_str(args, "boost_project"),
-                session_id: opt_str(args, "session_id"),
-                session_ids: (!session_ids.is_empty()).then_some(session_ids),
+                session_ids,
                 role,
                 event_type,
                 date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
@@ -487,24 +472,26 @@ fn execute_tool(
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
                 let _ = storage.record_search_usage(
                     &caller,
-                    "search_memory",
+                    TOOL_SEARCH_MEMORY,
                     query_str,
-                    &res.hits,
-                    res.relaxed_or,
+                    &res,
                     elapsed_ms,
                 );
             }
             if render_compact {
-                let text = format_search_compact(&res.hits, res.relaxed_or, &sync_status);
-                Ok((text, Value::Null))
+                Ok(ToolOutput::Compact(format_search_compact(
+                    &res.hits,
+                    res.relaxed_or,
+                    &sync_status,
+                )))
             } else {
                 let payload = json!({
                     "hits": res.hits,
                     "count": res.hits.len(),
                     "relaxed_or": res.relaxed_or,
-                    "sync": sync_status,
+                    "sync": sync_status.to_json(),
                 });
-                Ok((String::new(), payload))
+                Ok(ToolOutput::Json(payload))
             }
         }
         TOOL_GET_SESSION_CONTEXT => {
@@ -533,9 +520,9 @@ fn execute_tool(
                 );
             }
             if render_compact {
-                Ok((format_context_compact(&ctx), Value::Null))
+                Ok(ToolOutput::Compact(format_context_compact(&ctx)))
             } else {
-                Ok((String::new(), serde_json::to_value(ctx)?))
+                Ok(ToolOutput::Json(serde_json::to_value(ctx)?))
             }
         }
         TOOL_GET_EVENT_DETAIL => {
@@ -547,7 +534,7 @@ fn execute_tool(
             if ids.len() == 1 {
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8000) as usize;
-                let detail = storage.get_event_detail_with_offset(
+                let detail = storage.get_event_detail(
                     ids[0],
                     offset,
                     limit,
@@ -568,9 +555,9 @@ fn execute_tool(
                     );
                 }
                 if render_compact {
-                    Ok((format_detail_compact(&detail), Value::Null))
+                    Ok(ToolOutput::Compact(format_detail_compact(&detail)))
                 } else {
-                    Ok((String::new(), serde_json::to_value(detail)?))
+                    Ok(ToolOutput::Json(serde_json::to_value(detail)?))
                 }
             } else {
                 let total_budget = args
@@ -586,7 +573,7 @@ fn execute_tool(
                     if storage.get_event(id)?.is_none() {
                         items.push(BatchDetailItem::NotFound(id));
                     } else {
-                        let detail = storage.get_event_detail_with_offset(
+                        let detail = storage.get_event_detail(
                             id,
                             0,
                             per_item_limit,
@@ -617,7 +604,7 @@ fn execute_tool(
                 }
 
                 if render_compact {
-                    Ok((format_details_batch_compact(&items), Value::Null))
+                    Ok(ToolOutput::Compact(format_details_batch_compact(&items)))
                 } else {
                     let json_items: Vec<Value> = items
                         .into_iter()
@@ -631,7 +618,9 @@ fn execute_tool(
                         })
                         .collect();
                     let count = json_items.len();
-                    Ok((String::new(), json!({"items": json_items, "count": count})))
+                    Ok(ToolOutput::Json(
+                        json!({"items": json_items, "count": count}),
+                    ))
                 }
             }
         }
@@ -661,17 +650,17 @@ fn execute_tool(
                 );
             }
             if render_compact {
-                Ok((
-                    format_sessions_compact(&sessions, &sync_status),
-                    Value::Null,
-                ))
+                Ok(ToolOutput::Compact(format_sessions_compact(
+                    &sessions,
+                    &sync_status,
+                )))
             } else {
                 let payload = json!({
                     "sessions": sessions,
                     "count": sessions.len(),
-                    "sync": sync_status,
+                    "sync": sync_status.to_json(),
                 });
-                Ok((String::new(), payload))
+                Ok(ToolOutput::Json(payload))
             }
         }
         TOOL_QUERY_SQL => {
@@ -700,7 +689,10 @@ fn execute_tool(
                 );
             }
             if render_compact {
-                Ok((format_sql_compact(&result, &sync_status), Value::Null))
+                Ok(ToolOutput::Compact(format_sql_compact(
+                    &result,
+                    &sync_status,
+                )))
             } else {
                 let payload = json!({
                     "columns": result.columns,
@@ -708,12 +700,24 @@ fn execute_tool(
                     "row_count": result.row_count,
                     "truncated": result.truncated,
                     "elapsed_ms": result.elapsed_ms,
-                    "sync": sync_status,
+                    "sync": sync_status.to_json(),
                 });
-                Ok((String::new(), payload))
+                Ok(ToolOutput::Json(payload))
             }
         }
         other => Err(anyhow!("unknown tool '{}'", other)),
+    }
+}
+
+fn merge_session_filters(single: Option<String>, list: Vec<String>) -> Option<Vec<String>> {
+    match (single, list.is_empty()) {
+        (Some(s), true) => Some(vec![s]),
+        (Some(s), false) => {
+            let intersected: Vec<String> = list.into_iter().filter(|id| id == &s).collect();
+            Some(intersected)
+        }
+        (None, false) => Some(list),
+        (None, true) => None,
     }
 }
 
@@ -801,23 +805,5 @@ fn opt_str_vec(args: &Value, key: &str) -> Result<Vec<String>> {
             Ok(out)
         }
         Some(_) => Err(anyhow!("invalid array argument '{}'", key)),
-    }
-}
-
-fn sync_meta(report: &crate::domain::SyncReport) -> Value {
-    if report.budget_reached {
-        json!({
-            "files_synced": report.files_synced,
-            "events_inserted": report.events_inserted,
-            "budget_reached": true,
-            "remaining_files": report.remaining_files,
-            "note": "Time budget reached during incremental sync; older files remain queued for background/next sync."
-        })
-    } else {
-        json!({
-            "files_synced": report.files_synced,
-            "events_inserted": report.events_inserted,
-            "budget_reached": false
-        })
     }
 }

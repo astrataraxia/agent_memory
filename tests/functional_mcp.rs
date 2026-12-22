@@ -875,3 +875,123 @@ fn mcp_query_sql_readonly_guards_and_scoped_filters() {
     assert_eq!(lp["count"], 1);
     assert_eq!(lp["sessions"][0]["session_id"], "sess-sql-a");
 }
+
+#[test]
+fn mcp_clamps_context_window_rejects_bad_sort_and_handles_max_offset() {
+    let env = FixtureEnv::new();
+    let lines: Vec<String> = (0..45)
+        .map(|i| {
+            user_line(
+                i,
+                &format!("2026-12-15T00:{:02}:{:02}Z", i / 60, i % 60),
+                &format!("BOUND_CTX_{} {}", i, "X".repeat(1200)),
+            )
+        })
+        .collect();
+    env.write_session_lines("sess-bounds", &lines);
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    let ctx_over = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_session_context",
+                "arguments": { "event_id": 40, "before": 50, "after": 0, "max_chars": 100000, "response_format": "json" }
+            }
+        }),
+    )
+    .unwrap();
+    let ctx_json: Value =
+        serde_json::from_str(ctx_over["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let events = ctx_json["events"].as_array().unwrap();
+    assert!(events.len() <= 31, "got {} events", events.len());
+    let total_chars: usize = events
+        .iter()
+        .map(|e| e["content"].as_str().unwrap().chars().count())
+        .sum();
+    assert!(total_chars <= 32_000, "got {} chars", total_chars);
+
+    let ctx_max = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_session_context",
+                "arguments": { "event_id": 40, "before": u64::MAX, "after": 0, "max_chars": 100000, "response_format": "json" }
+            }
+        }),
+    )
+    .unwrap();
+    let ctx_max_json: Value =
+        serde_json::from_str(ctx_max["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(ctx_max_json["events"].as_array().unwrap().len() <= 31);
+
+    let bad_sort = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "search_memory",
+                "arguments": { "query": "BOUND_CTX", "sort": "bogus_sort" }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(bad_sort["result"]["isError"], true);
+
+    let wrap_search = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "search_memory",
+                "arguments": { "query": "BOUND_CTX", "max_per_session": 0, "offset": u64::MAX, "response_format": "json" }
+            }
+        }),
+    )
+    .unwrap();
+    let ws: Value = serde_json::from_str(
+        wrap_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ws["count"], 0);
+
+    let wrap_sessions = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "list_recent_sessions",
+                "arguments": { "offset": u64::MAX, "response_format": "json" }
+            }
+        }),
+    )
+    .unwrap();
+    let wl: Value = serde_json::from_str(
+        wrap_sessions["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wl["count"], 0);
+}
