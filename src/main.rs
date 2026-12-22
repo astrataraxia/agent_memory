@@ -1,7 +1,7 @@
 use agent_memory::config::Config;
 use agent_memory::domain::{
-    EventType, Role, SearchQuery, SessionKind, SortOrder, CLI_TOOL_CONTEXT, CLI_TOOL_DETAIL,
-    CLI_TOOL_SEARCH, CLI_TOOL_SESSIONS,
+    EventType, ListSessionsQuery, Role, SearchQuery, SessionKind, SortOrder, SqlQueryOptions,
+    CLI_TOOL_CONTEXT, CLI_TOOL_DETAIL, CLI_TOOL_SEARCH, CLI_TOOL_SESSIONS, CLI_TOOL_SQL,
 };
 use agent_memory::ingest;
 use agent_memory::mcp;
@@ -72,6 +72,10 @@ enum Commands {
         #[arg(long)]
         session: Option<String>,
 
+        /// Restrict search to one or more session IDs (repeatable)
+        #[arg(long = "session-id")]
+        session_ids: Vec<String>,
+
         #[arg(long)]
         role: Option<String>,
 
@@ -95,6 +99,10 @@ enum Commands {
         /// Sort by most recent timestamp instead of BM25 relevance
         #[arg(long)]
         recent: bool,
+
+        /// Pagination offset into search results
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
 
         /// Skip automatic lazy sync before searching
         #[arg(long)]
@@ -141,10 +149,42 @@ enum Commands {
         #[arg(long)]
         agent: Option<String>,
 
+        /// Restrict listing to one or more session IDs (repeatable)
+        #[arg(long = "session-id")]
+        session_ids: Vec<String>,
+
+        #[arg(long)]
+        from: Option<String>,
+
+        #[arg(long)]
+        to: Option<String>,
+
+        /// Pagination offset
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+
         /// Include internal subagent sessions
         #[arg(long)]
         include_subagents: bool,
 
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// Execute a single read-only SQL query (SELECT/WITH/EXPLAIN SELECT) against the event log DB
+    Sql {
+        /// SQL query text
+        query: String,
+
+        /// Maximum rows to return (max 500)
+        #[arg(long, default_value_t = 100)]
+        max_rows: usize,
+
+        /// Timeout in milliseconds (50..=10000)
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+
+        /// Skip automatic lazy sync before executing SQL
         #[arg(long)]
         no_sync: bool,
     },
@@ -250,6 +290,7 @@ fn main() -> Result<()> {
             agent,
             project,
             session,
+            session_ids,
             role,
             event_type,
             from,
@@ -257,6 +298,7 @@ fn main() -> Result<()> {
             no_subagents,
             max_per_session,
             recent,
+            offset,
             no_sync,
         } => {
             let mut storage = Storage::open(&cfg.db_path)?;
@@ -285,6 +327,7 @@ fn main() -> Result<()> {
                 project,
                 boost_project: None,
                 session_id: session,
+                session_ids: (!session_ids.is_empty()).then_some(session_ids),
                 role: parsed_role,
                 event_type: parsed_event_type,
                 date_from: from,
@@ -300,6 +343,7 @@ fn main() -> Result<()> {
                 } else {
                     SortOrder::Relevance
                 },
+                offset,
                 limit,
             })?;
             if cfg.usage_metrics {
@@ -448,6 +492,10 @@ fn main() -> Result<()> {
             limit,
             project,
             agent,
+            session_ids,
+            from,
+            to,
+            offset,
             include_subagents,
             no_sync,
         } => {
@@ -465,12 +513,16 @@ fn main() -> Result<()> {
             }
 
             let t0 = Instant::now();
-            let sessions = storage.list_recent_sessions(
-                project.as_deref(),
-                agent.as_deref(),
+            let sessions = storage.list_sessions(&ListSessionsQuery {
+                project,
+                source_agent: agent,
+                session_ids: (!session_ids.is_empty()).then_some(session_ids),
+                date_from: from,
+                date_to: to,
                 include_subagents,
+                offset,
                 limit,
-            )?;
+            })?;
             if cfg.usage_metrics {
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
                 let _ = storage.record_other_usage(
@@ -503,6 +555,65 @@ fn main() -> Result<()> {
                         parent_tag,
                         s.title.as_deref().unwrap_or("(untitled)")
                     );
+                }
+            }
+            Ok(())
+        }
+        Commands::Sql {
+            query,
+            max_rows,
+            timeout_ms,
+            no_sync,
+        } => {
+            let mut storage = Storage::open(&cfg.db_path)?;
+            if !no_sync {
+                if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
+                    let adapters = ingest::default_adapters(&cfg);
+                    let _ = ingest::sync_all(
+                        &mut storage,
+                        &adapters,
+                        &cfg,
+                        Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
+                    )?;
+                }
+            }
+
+            let t0 = Instant::now();
+            let result = storage.query_sql(
+                &query,
+                &SqlQueryOptions {
+                    max_rows,
+                    timeout_ms,
+                    ..Default::default()
+                },
+            )?;
+            if cfg.usage_metrics {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ =
+                    storage.record_other_usage("cli", CLI_TOOL_SQL, result.row_count, elapsed_ms);
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let trunc = if result.truncated { " [truncated]" } else { "" };
+                println!(
+                    "Rows: {} ({} ms){}",
+                    result.row_count, result.elapsed_ms, trunc
+                );
+                if !result.columns.is_empty() {
+                    println!("{}", result.columns.join(" | "));
+                }
+                for row in &result.rows {
+                    let cells: Vec<String> = row
+                        .iter()
+                        .map(|v| match v {
+                            serde_json::Value::Null => "NULL".to_string(),
+                            serde_json::Value::String(s) => s.replace(['\r', '\n'], " "),
+                            other => other.to_string(),
+                        })
+                        .collect();
+                    println!("{}", cells.join(" | "));
                 }
             }
             Ok(())

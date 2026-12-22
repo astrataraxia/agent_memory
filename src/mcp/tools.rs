@@ -1,12 +1,14 @@
 use crate::config::Config;
 use crate::domain::{
-    EventType, Role, SearchQuery, SortOrder, TOOL_GET_EVENT_DETAIL, TOOL_GET_SESSION_CONTEXT,
-    TOOL_LIST_RECENT_SESSIONS, TOOL_SEARCH_MEMORY,
+    EventType, ListSessionsQuery, Role, SearchQuery, SortOrder, SqlQueryOptions,
+    TOOL_GET_EVENT_DETAIL, TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_QUERY_SQL,
+    TOOL_SEARCH_MEMORY,
 };
 use crate::ingest;
 use crate::mcp::format::{
     format_context_compact, format_detail_compact, format_details_batch_compact,
-    format_search_compact, format_sessions_compact, frame_untrusted, BatchDetailItem,
+    format_search_compact, format_sessions_compact, format_sql_compact, frame_untrusted,
+    BatchDetailItem,
 };
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
@@ -106,6 +108,11 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional exact session_id filter."
                     },
+                    "session_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of exact session_ids to restrict search to."
+                    },
                     "role": {
                         "type": "string",
                         "enum": ["user", "assistant", "tool", "system"],
@@ -140,6 +147,12 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["relevance", "recent"],
                         "description": "Sort by composite relevance (default) or most recent timestamp."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Pagination offset into ranked/sorted results."
                     },
                     "limit": {
                         "type": "integer",
@@ -256,15 +269,34 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional agent filter (e.g. 'antigravity', 'opencode')."
                     },
+                    "session_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of exact session_ids to include."
+                    },
+                    "date_from": {
+                        "type": "string",
+                        "description": "Optional lower updated_at bound (ISO-8601, e.g. '2026-12-01'). Alias: from_date."
+                    },
+                    "date_to": {
+                        "type": "string",
+                        "description": "Optional upper updated_at bound (ISO-8601, e.g. '2026-12-07'). Alias: to_date."
+                    },
                     "include_subagents": {
                         "type": "boolean",
                         "default": false,
                         "description": "Include internal subagent sessions in the listing (default: false)."
                     },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Pagination offset."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 50,
+                        "maximum": 100,
                         "default": 10
                     },
                     "response_format": {
@@ -274,6 +306,40 @@ pub fn tool_definitions() -> Value {
                         "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
                     }
                 }
+            }
+        },
+        {
+            "name": "query_sql",
+            "description": "Run a single read-only SQLite query (SELECT/WITH/EXPLAIN SELECT) over the raw event log database for aggregations, multi-filter exploration, timeline analysis, or FTS5 joins. Tables: sessions(session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at), events(id, session_id, external_id, seq, timestamp, role, event_type, tool_name, content, content_size, truncated, source_file, source_line, source_byte_offset, metadata_json), events_fts(content) [FTS5 trigram, rowid=events.id], usage_log(id, ts, caller_agent, tool_name, query, result_count, latency_ms, relaxed_or). Enforces SQLITE_OPEN_READ_ONLY, PRAGMA query_only=ON, row cap, and timeout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sql": {
+                        "type": "string",
+                        "description": "Single read-only SELECT, WITH, or EXPLAIN SELECT query (max 8192 chars)."
+                    },
+                    "max_rows": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "default": 100,
+                        "description": "Maximum rows to return (default: 100, max: 500)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 10000,
+                        "default": 2000,
+                        "description": "Execution timeout in milliseconds (default: 2000, max: 10000)."
+                    },
+                    "response_format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact",
+                        "description": "Output format: 'compact' (default, nonce-framed pipe table) or 'json'."
+                    }
+                },
+                "required": ["sql"]
             }
         }
     ])
@@ -388,16 +454,18 @@ fn execute_tool(
                 .map(|s| s.parse::<EventType>())
                 .transpose()?;
 
+            let session_ids = opt_str_vec(args, "session_ids")?;
             let q = SearchQuery {
                 query: query_str.to_string(),
                 source_agent: opt_str(args, "source_agent"),
                 project: opt_str(args, "project"),
                 boost_project: opt_str(args, "boost_project"),
                 session_id: opt_str(args, "session_id"),
+                session_ids: (!session_ids.is_empty()).then_some(session_ids),
                 role,
                 event_type,
-                date_from: opt_str(args, "date_from"),
-                date_to: opt_str(args, "date_to"),
+                date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
+                date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
                 include_subagents: opt_bool(args, "include_subagents", true)?,
                 max_per_session: match args.get("max_per_session").and_then(Value::as_u64) {
                     Some(0) => None,
@@ -405,6 +473,7 @@ fn execute_tool(
                     None => Some(2),
                 },
                 sort,
+                offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
                 limit: args
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -568,17 +637,19 @@ fn execute_tool(
         }
         TOOL_LIST_RECENT_SESSIONS => {
             let t0 = Instant::now();
-            let project = opt_str(args, "project");
-            let source_agent = opt_str(args, "source_agent");
-            let include_subagents = opt_bool(args, "include_subagents", false)?;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let session_ids = opt_str_vec(args, "session_ids")?;
+            let q = ListSessionsQuery {
+                project: opt_str(args, "project"),
+                source_agent: opt_str(args, "source_agent"),
+                session_ids: (!session_ids.is_empty()).then_some(session_ids),
+                date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
+                date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
+                include_subagents: opt_bool(args, "include_subagents", false)?,
+                offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
+            };
 
-            let sessions = storage.list_recent_sessions(
-                project.as_deref(),
-                source_agent.as_deref(),
-                include_subagents,
-                limit,
-            )?;
+            let sessions = storage.list_sessions(&q)?;
             if cfg.usage_metrics {
                 let caller = caller_agent_name();
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -598,6 +669,45 @@ fn execute_tool(
                 let payload = json!({
                     "sessions": sessions,
                     "count": sessions.len(),
+                    "sync": sync_status,
+                });
+                Ok((String::new(), payload))
+            }
+        }
+        TOOL_QUERY_SQL => {
+            let t0 = Instant::now();
+            let sql = args
+                .get("sql")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required string argument 'sql'"))?;
+            let opts = SqlQueryOptions {
+                max_rows: args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize,
+                timeout_ms: args
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2_000),
+                ..Default::default()
+            };
+            let result = storage.query_sql(sql, &opts)?;
+            if cfg.usage_metrics {
+                let caller = caller_agent_name();
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let _ = storage.record_other_usage(
+                    &caller,
+                    TOOL_QUERY_SQL,
+                    result.row_count,
+                    elapsed_ms,
+                );
+            }
+            if render_compact {
+                Ok((format_sql_compact(&result, &sync_status), Value::Null))
+            } else {
+                let payload = json!({
+                    "columns": result.columns,
+                    "rows": result.rows,
+                    "row_count": result.row_count,
+                    "truncated": result.truncated,
+                    "elapsed_ms": result.elapsed_ms,
                     "sync": sync_status,
                 });
                 Ok((String::new(), payload))
@@ -672,6 +782,26 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn opt_str_vec(args: &Value, key: &str) -> Result<Vec<String>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("'{}' elements must be strings", key))?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(anyhow!("invalid array argument '{}'", key)),
+    }
 }
 
 fn sync_meta(report: &crate::domain::SyncReport) -> Value {

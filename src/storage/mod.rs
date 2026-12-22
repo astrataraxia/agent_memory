@@ -1,4 +1,5 @@
 pub mod query;
+pub mod sql;
 pub mod usage;
 pub mod writer;
 

@@ -19,13 +19,13 @@ Aligns the codebase with the closed-loop raw-log philosophy described in *The bi
 - **Schema migration `v5`:** idempotently drop legacy `event_curation`, `curated_memories`, `curated_memories_fts`, and triggers from pre-existing databases while keeping `sessions`, `events`, and `usage_log` intact.
 - **Retained guardrails (Keep):** secret redaction (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, PEM keys), self-memory recursion filtering, and 16 KB `tool_result` truncation backed by `full=true` source pointers.
 
-### Phase 2 — Lossless ingest (`thinking` & UI tool events)
+### Phase 2 — Lossless ingest (`thinking` & UI tool events) (Implemented)
 - **Make `thinking`/reasoning searchable:** store reasoning/thinking as dedicated `event_type = 'thinking'` rows indexed by FTS5 instead of hiding it inside `metadata_json`.
 - **Preserve UI tool events verbatim:** store `update_focus` / `update_steps` (and trivial `"OK"` tool results) in `events` instead of dropping them at ingest; filter at query time when needed.
 
-### Phase 3 — Query-time exploration primitives (`query_sql` & scoped filters)
-- Add a first-class read-only SQLite query tool (`query_sql`, MCP + CLI) guarded by `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, single read-only statement validation, row limit (`max_rows`), query length cap, and execution timeout (`progress_handler`).
-- Add `from_date`, `to_date`, `session_ids` filters, and pagination to `search_memory` and `list_recent_sessions`.
+### Phase 3 — Query-time exploration primitives (`query_sql` & scoped filters) (Implemented)
+- Add a first-class read-only SQLite query tool (`query_sql`, MCP + CLI `sql`) guarded by `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, single read-only statement validation, row limit (`max_rows`), query length cap, and execution timeout (`progress_handler`).
+- Add `from_date`, `to_date`, `session_ids` filters, and `offset` pagination to `search_memory` and `list_recent_sessions`.
 
 ### Phase 4 — Reproducible benchmark verification
 - Add a lightweight benchmark adapter inspired by `clavia-labs/agent-memory-benchmarks` (starting with LongMemEval V1-S or DolphinBench).

@@ -1,0 +1,524 @@
+use crate::domain::{SqlQueryOptions, SqlQueryResult};
+use crate::storage::Storage;
+use anyhow::{anyhow, Result};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+use serde_json::Value;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub const MAX_SQL_QUERY_CHARS: usize = 8_192;
+pub const MAX_SQL_ROWS: usize = 500;
+pub const MIN_SQL_TIMEOUT_MS: u64 = 50;
+pub const MAX_SQL_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_MAX_CELL_CHARS: usize = 2_000;
+pub const MAX_CELL_CHARS: usize = 32_000;
+
+const FORBIDDEN_KEYWORDS: &[&str] = &["ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX"];
+
+/// Validates that `sql` is a single read-only SQLite query (`SELECT`, `WITH`,
+/// `EXPLAIN SELECT/WITH`, or `EXPLAIN QUERY PLAN SELECT/WITH`) within length bounds.
+pub fn validate_readonly_sql(sql: &str) -> Result<String> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("SQL query cannot be empty"));
+    }
+    if trimmed.chars().count() > MAX_SQL_QUERY_CHARS {
+        return Err(anyhow!(
+            "SQL query exceeds maximum length of {} characters",
+            MAX_SQL_QUERY_CHARS
+        ));
+    }
+
+    let (tokens, statement_sql) = lex_single_statement(trimmed)?;
+    let Some(first) = tokens.first() else {
+        return Err(anyhow!("SQL query cannot be empty"));
+    };
+
+    let allowed_start = match first.as_str() {
+        "SELECT" | "WITH" => true,
+        "EXPLAIN" => match tokens.get(1).map(String::as_str) {
+            Some("SELECT" | "WITH") => true,
+            Some("QUERY")
+                if tokens.get(2).map(String::as_str) == Some("PLAN")
+                    && matches!(tokens.get(3).map(String::as_str), Some("SELECT" | "WITH")) =>
+            {
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+
+    if !allowed_start {
+        return Err(anyhow!(
+            "only single read-only SELECT/WITH (or EXPLAIN SELECT/WITH) queries are allowed; got '{}'",
+            first
+        ));
+    }
+
+    for tok in &tokens {
+        if FORBIDDEN_KEYWORDS.contains(&tok.as_str()) {
+            return Err(anyhow!("forbidden SQL keyword '{}'", tok));
+        }
+    }
+
+    Ok(statement_sql)
+}
+
+fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut tokens: Vec<String> = Vec::new();
+    let mut saw_semicolon_at: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Line comment: -- ... \n
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment: /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(anyhow!("unterminated block comment in SQL query"));
+            }
+            continue;
+        }
+
+        if saw_semicolon_at.is_some() {
+            return Err(anyhow!(
+                "multiple SQL statements are not allowed; send a single SELECT/WITH query"
+            ));
+        }
+
+        if b == b';' {
+            saw_semicolon_at = Some(i);
+            i += 1;
+            continue;
+        }
+
+        // Single-quoted string literal or double-quoted / backtick-quoted identifier
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Bracket-quoted identifier: [col name]
+        if b == b'[' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Bare word token (keyword/identifier)
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(input[start..i].to_ascii_uppercase());
+            continue;
+        }
+
+        i += 1;
+    }
+
+    let statement_sql = match saw_semicolon_at {
+        Some(pos) => input[..pos].trim().to_string(),
+        None => input.trim().to_string(),
+    };
+    Ok((tokens, statement_sql))
+}
+
+impl Storage {
+    /// Executes a validated read-only SQL query against the event log database.
+    /// File-backed databases open an isolated read-only connection so concurrent
+    /// writes or accidental mutations cannot leak across the boundary.
+    pub fn query_sql(&self, sql: &str, opts: &SqlQueryOptions) -> Result<SqlQueryResult> {
+        let validated_sql = validate_readonly_sql(sql)?;
+        let max_rows = opts.max_rows.clamp(1, MAX_SQL_ROWS);
+        let timeout_ms = opts
+            .timeout_ms
+            .clamp(MIN_SQL_TIMEOUT_MS, MAX_SQL_TIMEOUT_MS);
+        let max_cell_chars = if opts.max_cell_chars == 0 {
+            DEFAULT_MAX_CELL_CHARS
+        } else {
+            opts.max_cell_chars.min(MAX_CELL_CHARS)
+        };
+
+        if self.db_path() == Path::new(":memory:") {
+            let guard = InMemoryReadOnlyGuard::enter(self.conn())?;
+            execute_readonly_query(
+                guard.conn,
+                &validated_sql,
+                max_rows,
+                timeout_ms,
+                max_cell_chars,
+            )
+        } else {
+            let conn = Connection::open_with_flags(
+                self.db_path(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.execute_batch(
+                "
+                PRAGMA query_only = ON;
+                PRAGMA busy_timeout = 2000;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA cache_size = -8000;
+                ",
+            )?;
+            execute_readonly_query(&conn, &validated_sql, max_rows, timeout_ms, max_cell_chars)
+        }
+    }
+}
+
+struct InMemoryReadOnlyGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> InMemoryReadOnlyGuard<'a> {
+    fn enter(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Self { conn })
+    }
+}
+
+impl Drop for InMemoryReadOnlyGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+        let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
+    }
+}
+
+struct ProgressHandlerGuard<'a>(&'a Connection);
+
+impl Drop for ProgressHandlerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+fn execute_readonly_query(
+    conn: &Connection,
+    sql: &str,
+    max_rows: usize,
+    timeout_ms: u64,
+    max_cell_chars: usize,
+) -> Result<SqlQueryResult> {
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(timeout_ms);
+    conn.progress_handler(1_000, Some(move || Instant::now() >= deadline));
+    let _handler_guard = ProgressHandlerGuard(conn);
+
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|err| map_sqlite_error(err, timeout_ms))?;
+    if !stmt.readonly() {
+        return Err(anyhow!("only read-only SQL statements are allowed"));
+    }
+
+    let columns: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|c| (*c).to_string())
+        .collect();
+    let col_count = columns.len();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut truncated = false;
+
+    let mut sql_rows = stmt
+        .query([])
+        .map_err(|err| map_sqlite_error(err, timeout_ms))?;
+    loop {
+        match sql_rows.next() {
+            Ok(Some(row)) => {
+                if rows.len() >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                let mut out_row = Vec::with_capacity(col_count);
+                for idx in 0..col_count {
+                    let val = row
+                        .get_ref(idx)
+                        .map_err(|err| map_sqlite_error(err, timeout_ms))?;
+                    out_row.push(value_ref_to_json(val, max_cell_chars));
+                }
+                rows.push(out_row);
+            }
+            Ok(None) => break,
+            Err(err) => return Err(map_sqlite_error(err, timeout_ms)),
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let row_count = rows.len();
+    Ok(SqlQueryResult {
+        columns,
+        rows,
+        row_count,
+        truncated,
+        elapsed_ms,
+    })
+}
+
+fn map_sqlite_error(err: rusqlite::Error, timeout_ms: u64) -> anyhow::Error {
+    if matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::OperationInterrupted
+    ) {
+        anyhow!("SQL query timed out after {} ms", timeout_ms)
+    } else {
+        anyhow!("SQL error: {}", err)
+    }
+}
+
+fn value_ref_to_json(val: ValueRef<'_>, max_cell_chars: usize) -> Value {
+    match val {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => Value::from(i),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        ValueRef::Text(bytes) => {
+            let s = String::from_utf8_lossy(bytes);
+            if s.chars().count() <= max_cell_chars {
+                Value::String(s.into_owned())
+            } else {
+                let clipped: String = s.chars().take(max_cell_chars).collect();
+                Value::String(format!("{}… [truncated]", clipped))
+            }
+        }
+        ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
+
+    fn seed_storage(storage: &mut Storage) {
+        let session = SessionRecord {
+            session_id: "sess-sql-1".into(),
+            source_agent: "antigravity".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: Some("/repo/app".into()),
+            title: Some("SQL test session".into()),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:10:00Z".into(),
+        };
+        let events: Vec<EventInput> = (0..5)
+            .map(|i| EventInput {
+                session_id: "sess-sql-1".into(),
+                external_id: format!("ext-sql-{}", i),
+                seq: i * 10,
+                timestamp: format!("2026-12-01T00:0{}:00Z", i),
+                role: if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                event_type: if i == 3 {
+                    EventType::Thinking
+                } else {
+                    EventType::Message
+                },
+                tool_name: None,
+                content: if i == 4 {
+                    format!("LONG_CELL_{}", "가".repeat(300))
+                } else {
+                    format!("SQL_NEEDLE_{} hello; DROP TABLE events;", i)
+                },
+                content_size: 40,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            })
+            .collect();
+        storage.write_batch(Some(&session), &events, None).unwrap();
+    }
+
+    #[test]
+    fn validator_accepts_single_readonly_queries_and_handles_comments_and_literals() {
+        for ok_sql in [
+            "SELECT * FROM events LIMIT 5",
+            "  select count(*) from sessions;  ",
+            "WITH cte AS (SELECT id FROM events) SELECT * FROM cte",
+            "-- leading comment\nSELECT 'a; DROP TABLE events' AS s /* block */",
+            "EXPLAIN SELECT * FROM events WHERE id = 1",
+            "EXPLAIN QUERY PLAN SELECT * FROM events",
+        ] {
+            assert!(
+                validate_readonly_sql(ok_sql).is_ok(),
+                "expected valid SQL: {}",
+                ok_sql
+            );
+        }
+    }
+
+    #[test]
+    fn validator_rejects_writes_ddl_pragmas_multistatements_and_limits() {
+        let too_long = format!("SELECT '{}'", "a".repeat(MAX_SQL_QUERY_CHARS + 1));
+        for bad_sql in [
+            "",
+            "   -- only comment",
+            "INSERT INTO events VALUES (1)",
+            "UPDATE events SET content = 'x'",
+            "DELETE FROM events",
+            "DROP TABLE events",
+            "ALTER TABLE events ADD COLUMN x TEXT",
+            "CREATE TABLE t(a INT)",
+            "REPLACE INTO sessions VALUES ('a')",
+            "PRAGMA user_version = 99",
+            "ATTACH DATABASE ':memory:' AS other",
+            "DETACH DATABASE other",
+            "VACUUM",
+            "REINDEX",
+            "SELECT 1; DROP TABLE events",
+            "SELECT 1; SELECT 2",
+            "SELECT 1 /* unterminated",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_readonly_sql(bad_sql).is_err(),
+                "expected rejected SQL: {}",
+                bad_sql
+            );
+        }
+    }
+
+    #[test]
+    fn query_sql_supports_joins_fts_row_caps_cell_clipping_and_timeout() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        seed_storage(&mut storage);
+
+        let joined = storage
+            .query_sql(
+                "SELECT s.source_agent, e.event_type, COUNT(*) AS cnt
+                 FROM events e
+                 JOIN sessions s ON s.session_id = e.session_id
+                 GROUP BY s.source_agent, e.event_type
+                 ORDER BY e.event_type",
+                &SqlQueryOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(joined.columns, vec!["source_agent", "event_type", "cnt"]);
+        assert_eq!(joined.row_count, 2);
+        assert!(!joined.truncated);
+
+        let fts = storage
+            .query_sql(
+                "SELECT e.id, e.content FROM events_fts f JOIN events e ON e.id = f.rowid WHERE events_fts MATCH '\"SQL_NEEDLE_3\"'",
+                &SqlQueryOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fts.row_count, 1);
+
+        let capped = storage
+            .query_sql(
+                "SELECT id, content FROM events ORDER BY id",
+                &SqlQueryOptions {
+                    max_rows: 2,
+                    timeout_ms: 2000,
+                    max_cell_chars: 100,
+                },
+            )
+            .unwrap();
+        assert_eq!(capped.row_count, 2);
+        assert!(capped.truncated);
+
+        let clipped = storage
+            .query_sql(
+                "SELECT content FROM events WHERE seq = 40",
+                &SqlQueryOptions {
+                    max_rows: 10,
+                    timeout_ms: 2000,
+                    max_cell_chars: 25,
+                },
+            )
+            .unwrap();
+        let cell = clipped.rows[0][0].as_str().unwrap();
+        assert!(cell.ends_with("… [truncated]"));
+
+        // Verify runaway recursive CTE is interrupted by timeout
+        let timed_out = storage.query_sql(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT COUNT(*) FROM cnt",
+            &SqlQueryOptions {
+                max_rows: 10,
+                timeout_ms: 50,
+                max_cell_chars: 100,
+            },
+        );
+        assert!(timed_out.is_err());
+        assert!(timed_out
+            .unwrap_err()
+            .to_string()
+            .contains("timed out after"));
+    }
+
+    #[test]
+    fn query_sql_uses_isolated_readonly_connection_for_file_db() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut storage = Storage::open(tmp.path()).unwrap();
+        seed_storage(&mut storage);
+
+        let res = storage
+            .query_sql(
+                "SELECT COUNT(*) AS cnt FROM events",
+                &SqlQueryOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(res.row_count, 1);
+        assert_eq!(res.rows[0][0], Value::from(5));
+
+        // Write attempts must fail cleanly even if SQLite receives them
+        assert!(storage
+            .query_sql("DELETE FROM events", &SqlQueryOptions::default())
+            .is_err());
+        assert_eq!(storage.stats().unwrap().event_count, 5);
+    }
+}

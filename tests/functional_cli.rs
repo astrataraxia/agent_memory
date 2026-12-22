@@ -396,3 +396,97 @@ fn report_generates_self_contained_html_and_json() {
     assert!(!ok, "invalid --since should fail");
     assert!(!err.is_empty());
 }
+
+#[test]
+fn cli_sql_readonly_and_scoped_filters_pagination() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-cli-s1",
+        &[user_line(0, "2026-12-01T10:00:00Z", "CLI_SCOPE_KEY one")],
+    );
+    env.write_session_lines(
+        "sess-cli-s2",
+        &[user_line(0, "2026-12-05T10:00:00Z", "CLI_SCOPE_KEY two")],
+    );
+    env.write_session_lines(
+        "sess-cli-s3",
+        &[user_line(0, "2026-12-10T10:00:00Z", "CLI_SCOPE_KEY three")],
+    );
+
+    let (ok, _, err) = run_cli(&env, &["sync"]);
+    assert!(ok, "sync failed: {}", err);
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "sql",
+            "SELECT COUNT(*) AS cnt FROM events",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "sql --json failed: {}", err);
+    let sql_json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(sql_json["row_count"], 1);
+    assert_eq!(sql_json["rows"][0][0], 3);
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "sql",
+            "SELECT session_id FROM sessions ORDER BY session_id",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "sql text failed: {}", err);
+    assert!(out.contains("Rows: 3"));
+    assert!(out.contains("sess-cli-s2"));
+
+    // Write SQL must exit non-zero and leave DB intact
+    let (ok, _, _) = run_cli(&env, &["sql", "DELETE FROM events", "--no-sync"]);
+    assert!(!ok, "DELETE sql must fail");
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "search",
+            "CLI_SCOPE_KEY",
+            "--session-id",
+            "sess-cli-s1",
+            "--session-id",
+            "sess-cli-s2",
+            "--recent",
+            "--offset",
+            "1",
+            "--limit",
+            "1",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "scoped search failed: {}", err);
+    let hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], "sess-cli-s1");
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "sessions",
+            "--from",
+            "2026-12-01",
+            "--to",
+            "2026-12-06",
+            "--offset",
+            "1",
+            "--limit",
+            "10",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "scoped sessions failed: {}", err);
+    let sessions: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session_id"], "sess-cli-s1");
+}

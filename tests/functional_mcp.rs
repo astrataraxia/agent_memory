@@ -312,7 +312,7 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
     assert_eq!(lines[1]["id"], 1);
     assert_eq!(lines[1]["result"]["serverInfo"]["name"], "agent-memory");
     assert_eq!(lines[2]["id"], 2);
-    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 5);
     assert_eq!(lines[3]["id"], 3);
     assert_eq!(lines[3]["result"]["isError"], false);
     let text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
@@ -673,4 +673,205 @@ fn mcp_adversarial_queries_prompt_injection_and_weird_arg_types() {
         .as_str()
         .unwrap()
         .contains("invalid boolean argument 'include_subagents'"));
+}
+
+#[test]
+fn mcp_query_sql_readonly_guards_and_scoped_filters() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-sql-a",
+        &[
+            user_line(0, "2026-12-01T10:00:00Z", "SCOPED_SQL_TOKEN alpha"),
+            assistant_line(
+                1,
+                "2026-12-01T10:01:00Z",
+                Some("SCOPED_SQL_TOKEN alpha reply"),
+                Some("SCOPED_THINK_ALPHA"),
+                vec![],
+            ),
+        ],
+    );
+    env.write_session_lines(
+        "sess-sql-b",
+        &[user_line(
+            0,
+            "2026-12-05T10:00:00Z",
+            "SCOPED_SQL_TOKEN beta",
+        )],
+    );
+    env.write_session_lines(
+        "sess-sql-c",
+        &[user_line(
+            0,
+            "2026-12-10T10:00:00Z",
+            "SCOPED_SQL_TOKEN gamma",
+        )],
+    );
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // 1. query_sql compact + json
+    let sql_json = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "query_sql",
+                "arguments": {
+                    "sql": "SELECT event_type, COUNT(*) AS cnt FROM events GROUP BY event_type ORDER BY event_type",
+                    "response_format": "json"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(sql_json["result"]["isError"], false);
+    let payload: Value =
+        serde_json::from_str(sql_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["row_count"], 2);
+    assert_eq!(payload["columns"], json!(["event_type", "cnt"]));
+
+    let sql_compact = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "query_sql",
+                "arguments": {
+                    "sql": "SELECT session_id FROM sessions ORDER BY session_id"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(sql_compact["result"]["isError"], false);
+    let text = sql_compact["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("<<agent-memory-data "));
+    assert!(text.contains("Rows: 3"));
+    assert!(text.contains("sess-sql-a"));
+
+    // 2. Write/DDL/PRAGMA/multi-statement rejected cleanly
+    for bad in [
+        "DELETE FROM events",
+        "DROP TABLE events",
+        "PRAGMA user_version = 1",
+        "ATTACH DATABASE ':memory:' AS x",
+        "SELECT 1; DROP TABLE events",
+    ] {
+        let res = handle_request(
+            &mut storage,
+            &env.cfg,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_sql",
+                    "arguments": { "sql": bad }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["result"]["isError"], true, "must reject SQL: {}", bad);
+    }
+
+    // 3. search_memory with session_ids, from_date/to_date aliases, offset, and thinking filter
+    let scoped_search = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "search_memory",
+                "arguments": {
+                    "query": "SCOPED_SQL_TOKEN",
+                    "session_ids": ["sess-sql-a", "sess-sql-b"],
+                    "from_date": "2026-12-01",
+                    "to_date": "2026-12-06",
+                    "sort": "recent",
+                    "max_per_session": 0,
+                    "offset": 1,
+                    "limit": 1,
+                    "response_format": "json"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(scoped_search["result"]["isError"], false);
+    let sp: Value = serde_json::from_str(
+        scoped_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sp["count"], 1);
+    assert_eq!(sp["hits"][0]["session_id"], "sess-sql-a");
+
+    let think_search = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "search_memory",
+                "arguments": {
+                    "query": "SCOPED_THINK_ALPHA",
+                    "event_type": "thinking",
+                    "response_format": "json"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(think_search["result"]["isError"], false);
+    let tp: Value = serde_json::from_str(
+        think_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tp["count"], 1);
+    assert_eq!(tp["hits"][0]["event_type"], "thinking");
+
+    // 4. list_recent_sessions with date_from/date_to, session_ids, offset
+    let sess_res = handle_request(
+        &mut storage,
+        &env.cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "list_recent_sessions",
+                "arguments": {
+                    "date_from": "2026-12-01",
+                    "date_to": "2026-12-06",
+                    "session_ids": ["sess-sql-a", "sess-sql-b"],
+                    "offset": 1,
+                    "limit": 10,
+                    "response_format": "json"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(sess_res["result"]["isError"], false);
+    let lp: Value =
+        serde_json::from_str(sess_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(lp["count"], 1);
+    assert_eq!(lp["sessions"][0]["session_id"], "sess-sql-a");
 }

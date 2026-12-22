@@ -19,6 +19,7 @@ const SELF_MEMORY_TOOLS: &[&str] = &[
     "get_session_context",
     "get_event_detail",
     "list_recent_sessions",
+    "query_sql",
 ];
 
 pub struct AntigravityAdapter {
@@ -535,7 +536,9 @@ fn is_self_memory_result(stripped: &str) -> bool {
                 && trimmed.contains("\"truncated_in_db\""))
             || (trimmed.contains("\"budget_reached\"")
                 && trimmed.contains("\"sync\"")
-                && (trimmed.contains("\"hits\"") || trimmed.contains("\"sessions\""))))
+                && (trimmed.contains("\"hits\"")
+                    || trimmed.contains("\"sessions\"")
+                    || (trimmed.contains("\"columns\"") && trimmed.contains("\"row_count\"")))))
 }
 
 fn extract_user_request(raw: &str) -> String {
