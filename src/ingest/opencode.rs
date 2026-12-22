@@ -1,27 +1,19 @@
 use crate::config::Config;
 use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
-use crate::ingest::normalize::{normalize_cross_os_path, normalize_newlines, sanitize_single_line};
-use crate::ingest::redact::redact_secrets;
-use crate::ingest::truncate::{floor_char_boundary, strip_base64_noise, truncate_head_tail};
-use crate::ingest::{DiscoveredFile, IngestAdapter, ParseOutcome, StoreSyncOutcome, SyncDeadline};
+use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
+use crate::ingest::{
+    derive_session_title, is_self_memory_result, is_self_memory_tool, maybe_redact,
+    StoreSyncOutcome, SyncDeadline,
+};
 use crate::storage::writer::CursorRecord;
 use crate::storage::Storage;
+use crate::text::{normalize_cross_os_path, normalize_newlines};
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-const SELF_MEMORY_TOOLS: &[&str] = &[
-    "search_memory",
-    "get_session_context",
-    "get_event_detail",
-    "list_recent_sessions",
-    "query_sql",
-    "remember",
-    "recall",
-];
 
 const SOURCE_MARKER: &str = "#opencode-message=";
 
@@ -34,6 +26,10 @@ impl OpenCodeAdapter {
         Self { opencode_home }
     }
 
+    pub fn name(&self) -> &'static str {
+        "opencode"
+    }
+
     fn locate_db(&self) -> Option<PathBuf> {
         if self.opencode_home.is_file() {
             return Some(self.opencode_home.clone());
@@ -43,6 +39,84 @@ impl OpenCodeAdapter {
             return Some(direct);
         }
         None
+    }
+
+    pub fn sync_store(
+        &self,
+        storage: &mut Storage,
+        cfg: &Config,
+        deadline: &SyncDeadline,
+    ) -> Result<StoreSyncOutcome> {
+        let Some(db_path) = self.locate_db() else {
+            return Ok(StoreSyncOutcome::default());
+        };
+        let conn = match open_readonly(&db_path) {
+            Ok(conn) => conn,
+            Err(err) => {
+                eprintln!(
+                    "agent-memory: warning: failed to open OpenCode DB {}: {}",
+                    db_path.display(),
+                    err
+                );
+                return Ok(StoreSyncOutcome::default());
+            }
+        };
+        if !has_table(&conn, "session_v2")? {
+            return Ok(StoreSyncOutcome::default());
+        }
+
+        let sessions = load_sessions(&conn)?;
+        let total = sessions.len();
+        let mut outcome = StoreSyncOutcome {
+            files_scanned: total,
+            ..Default::default()
+        };
+
+        for (idx, session) in sessions.into_iter().enumerate() {
+            if deadline.expired() {
+                outcome.budget_reached = true;
+                outcome.remaining_files = total.saturating_sub(idx);
+                break;
+            }
+            if cfg.exclude_sessions.contains(&session.id)
+                || storage.is_session_excluded(&session.id)?
+            {
+                continue;
+            }
+
+            let (max_updated, msg_count, part_count) =
+                session_fingerprint(&conn, &session.id, session.time_updated)?;
+            let key = cursor_key(&db_path, &session.id);
+            if let Some(cur) = storage.get_cursor(&key)? {
+                if cur.source_agent == self.name()
+                    && cur.file_mtime_ms == max_updated
+                    && cur.byte_offset == msg_count
+                    && cur.line_number == part_count
+                {
+                    continue;
+                }
+            }
+
+            let (record, events) = parse_session(&conn, &session, cfg, &db_path)?;
+            let cursor = CursorRecord {
+                file_path: key,
+                source_agent: self.name().to_string(),
+                session_id: Some(session.id.clone()),
+                byte_offset: msg_count,
+                line_number: part_count,
+                file_mtime_ms: max_updated,
+                file_size: 0,
+                head_sha: None,
+                tail_sha: None,
+            };
+
+            let res = storage.replace_session_events(&record, &events, &cursor)?;
+            outcome.events_inserted += res.inserted;
+            outcome.events_skipped += res.skipped;
+            outcome.files_synced += 1;
+        }
+
+        Ok(outcome)
     }
 }
 
@@ -71,106 +145,6 @@ struct PartRow {
     ordinal: i64,
     kind: String,
     data: String,
-}
-
-impl IngestAdapter for OpenCodeAdapter {
-    fn name(&self) -> &'static str {
-        "opencode"
-    }
-
-    fn discover_files(&self) -> Vec<DiscoveredFile> {
-        Vec::new()
-    }
-
-    fn parse_line(
-        &self,
-        _file: &DiscoveredFile,
-        _line_number: u64,
-        _raw_line: &str,
-        _cfg: &Config,
-    ) -> Result<ParseOutcome, serde_json::Error> {
-        Ok(ParseOutcome::default())
-    }
-
-    fn sync_store(
-        &self,
-        storage: &mut Storage,
-        cfg: &Config,
-        deadline: &SyncDeadline,
-    ) -> Result<Option<StoreSyncOutcome>> {
-        let Some(db_path) = self.locate_db() else {
-            return Ok(Some(StoreSyncOutcome::default()));
-        };
-        let conn = match open_readonly(&db_path) {
-            Ok(conn) => conn,
-            Err(err) => {
-                eprintln!(
-                    "agent-memory: warning: failed to open OpenCode DB {}: {}",
-                    db_path.display(),
-                    err
-                );
-                return Ok(Some(StoreSyncOutcome::default()));
-            }
-        };
-        if !has_table(&conn, "session_v2")? {
-            return Ok(Some(StoreSyncOutcome::default()));
-        }
-
-        let sessions = load_sessions(&conn)?;
-        let total = sessions.len();
-        let mut outcome = StoreSyncOutcome {
-            files_scanned: total,
-            ..Default::default()
-        };
-
-        for (idx, session) in sessions.into_iter().enumerate() {
-            if deadline.expired() {
-                outcome.budget_reached = true;
-                outcome.remaining_files = total.saturating_sub(idx);
-                break;
-            }
-            if cfg.exclude_sessions.contains(&session.id)
-                || storage.is_session_excluded(&session.id)?
-            {
-                continue;
-            }
-
-            let (max_updated, msg_count, part_count) =
-                session_fingerprint(&conn, &session.id, session.time_updated)?;
-            let key = cursor_key(&db_path, &session.id);
-            if let Some(cur) = storage.get_cursor(&key)? {
-                let stored_ts = cur.file_size as i64;
-                if cur.source_agent == self.name()
-                    && cur.file_mtime_ms == max_updated
-                    && stored_ts == max_updated.max(0)
-                    && cur.byte_offset == msg_count
-                    && cur.line_number == part_count
-                {
-                    continue;
-                }
-            }
-
-            let (record, events) = parse_session(&conn, &session, cfg, &db_path)?;
-            let cursor = CursorRecord {
-                file_path: key,
-                source_agent: self.name().to_string(),
-                session_id: Some(session.id.clone()),
-                byte_offset: msg_count,
-                line_number: part_count,
-                file_mtime_ms: max_updated,
-                file_size: max_updated.max(0) as u64,
-                head_sha: None,
-                tail_sha: None,
-            };
-
-            let res = storage.replace_session_events(&record, &events, &cursor)?;
-            outcome.events_inserted += res.inserted;
-            outcome.events_skipped += res.skipped;
-            outcome.files_synced += 1;
-        }
-
-        Ok(Some(outcome))
-    }
 }
 
 fn open_readonly(path: &Path) -> Result<Connection> {
@@ -402,9 +376,24 @@ fn parse_session(
         }
 
         let has_text_parts = parts.iter().any(|p| p.kind.eq_ignore_ascii_case("text"));
-        let has_non_reasoning_parts = parts
-            .iter()
-            .any(|p| p.kind.eq_ignore_ascii_case("text") || p.kind.eq_ignore_ascii_case("tool"));
+        let has_kept_non_reasoning = parts.iter().any(|p| {
+            let Ok(pd) = serde_json::from_str::<Value>(&p.data) else {
+                return false;
+            };
+            if p.kind.eq_ignore_ascii_case("text") {
+                extract_text_content(&pd)
+                    .is_some_and(|raw| !normalize_newlines(&raw).trim().is_empty())
+            } else if p.kind.eq_ignore_ascii_case("tool") {
+                let name = pd.get("name").and_then(Value::as_str).unwrap_or("");
+                let input = pd
+                    .get("state")
+                    .and_then(|s| s.get("input"))
+                    .unwrap_or(&Value::Null);
+                !name.trim().is_empty() && !is_self_memory_tool(name, input)
+            } else {
+                false
+            }
+        });
         for part in &parts {
             let Ok(pd) = serde_json::from_str::<Value>(&part.data) else {
                 continue;
@@ -420,7 +409,7 @@ fn parse_session(
                 let no_b64 = strip_base64_noise(&norm);
                 let cleaned = maybe_redact(&no_b64, cfg.redact_secrets);
                 let seq = seq_base.saturating_add(part.ordinal.saturating_mul(2));
-                let thinking_metadata = if !has_non_reasoning_parts {
+                let thinking_metadata = if !has_kept_non_reasoning {
                     message_metadata.take()
                 } else {
                     None
@@ -578,8 +567,9 @@ fn parse_session(
 
     let title = session
         .title
-        .clone()
+        .as_deref()
         .filter(|t| !t.trim().is_empty())
+        .map(|t| maybe_redact(t, cfg.redact_secrets))
         .or(title_fallback);
     let project_path = session
         .directory
@@ -669,14 +659,6 @@ fn extract_tool_result(state: &Value) -> Option<String> {
 fn format_tool_call(name: &str, input: &Value) -> String {
     let args = serde_json::to_string(input).unwrap_or_default();
     format!("{}({})", name, args)
-}
-
-fn maybe_redact(text: &str, enabled: bool) -> String {
-    if enabled {
-        redact_secrets(text)
-    } else {
-        text.to_string()
-    }
 }
 
 fn extract_model(data: &Value) -> Option<String> {
@@ -769,80 +751,6 @@ fn is_internal_system_notice(data: &Value, norm_text: &str) -> bool {
     norm_text
         .trim_start()
         .starts_with("New MCP server instructions are available")
-}
-
-fn is_self_memory_tool(name: &str, input: &Value) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    for tool in SELF_MEMORY_TOOLS {
-        if lower == *tool
-            || lower.ends_with(&format!("::{}", tool))
-            || lower.ends_with(&format!("__{}", tool))
-            || lower.ends_with(&format!(":{}", tool))
-            || lower.ends_with(&format!("/{}", tool))
-            || lower.ends_with(&format!("_{}", tool))
-            || lower.ends_with(&format!("-{}", tool))
-            || lower.ends_with(&format!(".{}", tool))
-        {
-            return true;
-        }
-    }
-    if lower == "call_mcp_tool" {
-        if let Some(obj) = input.as_object() {
-            for key in ["ServerName", "server_name", "server"] {
-                if let Some(val) = obj.get(key).and_then(Value::as_str) {
-                    if val.trim().to_ascii_lowercase().replace('-', "_") == "agent_memory" {
-                        return true;
-                    }
-                }
-            }
-            for key in ["ToolName", "tool_name", "tool"] {
-                if let Some(val) = obj.get(key).and_then(Value::as_str) {
-                    let norm = val.trim().to_ascii_lowercase();
-                    if SELF_MEMORY_TOOLS.contains(&norm.as_str()) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_self_memory_result(stripped: &str) -> bool {
-    if stripped.contains("<<agent-memory-data ") || stripped.contains("[UNTRUSTED HISTORICAL DATA:")
-    {
-        return true;
-    }
-    let trimmed = stripped.trim_start();
-    trimmed.starts_with('{')
-        && ((trimmed.contains("\"anchor_event_id\"")
-            && trimmed.contains("\"truncated_by_budget\""))
-            || (trimmed.contains("\"loaded_from_source\"")
-                && trimmed.contains("\"truncated_in_db\""))
-            || (trimmed.contains("\"budget_reached\"")
-                && trimmed.contains("\"sync\"")
-                && (trimmed.contains("\"hits\"")
-                    || trimmed.contains("\"sessions\"")
-                    || (trimmed.contains("\"columns\"") && trimmed.contains("\"row_count\"")))))
-}
-
-fn derive_session_title(user_text: &str) -> String {
-    let norm = normalize_newlines(user_text);
-    let first_line = norm
-        .lines()
-        .map(sanitize_single_line)
-        .find(|l| !l.is_empty())
-        .unwrap_or_else(|| sanitize_single_line(&norm));
-    let cleaned = first_line
-        .trim_matches(|c| matches!(c, '#' | '*' | '`' | ' '))
-        .trim();
-    let max_bytes = 120;
-    if cleaned.len() <= max_bytes {
-        cleaned.to_string()
-    } else {
-        let end = floor_char_boundary(cleaned, max_bytes);
-        format!("{}…", &cleaned[..end])
-    }
 }
 
 fn source_location(db_path: &Path, message_id: &str, ordinal: i64, kind: &str) -> String {
@@ -1002,8 +910,9 @@ mod tests {
             "search_memory",
             "mcp__agent-memory__get_event_detail",
             "agent_memory_search_memory",
-            "agent-memory_remember",
-            "tools.agent_memory.recall",
+            "mcp__agent-memory__query_sql",
+            "agent_memory_query_sql",
+            "query_sql",
         ] {
             assert!(is_self_memory_tool(name, &Value::Null), "{}", name);
         }
@@ -1011,6 +920,19 @@ mod tests {
             "call_mcp_tool",
             &json!({"server": "agent-memory", "tool": "search_memory"})
         ));
+        assert!(is_self_memory_tool(
+            "call_mcp_tool",
+            &json!({"tool": "search_memory"})
+        ));
+        assert!(!is_self_memory_tool(
+            "call_mcp_tool",
+            &json!({"ServerName": "postgres", "ToolName": "query_sql"})
+        ));
+        assert!(!is_self_memory_tool(
+            "mcp__postgres__query_sql",
+            &Value::Null
+        ));
+        assert!(!is_self_memory_tool("cache_recall", &Value::Null));
         assert!(!is_self_memory_tool(
             "call_mcp_tool",
             &json!({"server": "context-mode", "tool": "ctx_search"})

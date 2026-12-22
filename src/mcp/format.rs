@@ -1,9 +1,9 @@
 use crate::domain::{
     estimate_tokens, EventDetailResult, SearchHit, SessionContextResult, SessionKind,
-    SessionSummary, SqlQueryResult,
+    SessionSummary, SqlQueryResult, SyncReport,
 };
-use crate::ingest::normalize::sanitize_single_line;
-use serde_json::Value;
+use crate::text::{sanitize_single_line, short_id};
+use serde_json::{json, Value};
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
@@ -11,6 +11,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub enum SyncStatus {
+    InProgress(&'static str),
+    SyncedRecently,
+    Completed(SyncReport),
+}
+
+impl SyncStatus {
+    pub fn to_json(&self) -> Value {
+        match self {
+            SyncStatus::InProgress(note) => json!({
+                "sync_in_progress": true,
+                "note": note
+            }),
+            SyncStatus::SyncedRecently => json!({
+                "synced_recently": true,
+                "budget_reached": false
+            }),
+            SyncStatus::Completed(report) if report.budget_reached => json!({
+                "files_synced": report.files_synced,
+                "events_inserted": report.events_inserted,
+                "budget_reached": true,
+                "remaining_files": report.remaining_files,
+                "note": "Time budget reached during incremental sync; older files remain queued for background/next sync."
+            }),
+            SyncStatus::Completed(report) => json!({
+                "files_synced": report.files_synced,
+                "events_inserted": report.events_inserted,
+                "budget_reached": false
+            }),
+        }
+    }
+}
 
 pub enum BatchDetailItem {
     Found(Box<EventDetailResult>),
@@ -37,7 +70,11 @@ pub fn frame_untrusted(body: &str) -> String {
     )
 }
 
-pub fn format_search_compact(hits: &[SearchHit], relaxed_or: bool, sync_status: &Value) -> String {
+pub fn format_search_compact(
+    hits: &[SearchHit],
+    relaxed_or: bool,
+    sync_status: &SyncStatus,
+) -> String {
     let mut out = String::new();
     let mode_note = if relaxed_or { " (or_fallback)" } else { "" };
     let sync_note = format_sync_note(sync_status);
@@ -191,7 +228,7 @@ fn write_detail_item(out: &mut String, detail: &EventDetailResult) {
     let _ = writeln!(out, "{}", detail.content);
 }
 
-pub fn format_sessions_compact(sessions: &[SessionSummary], sync_status: &Value) -> String {
+pub fn format_sessions_compact(sessions: &[SessionSummary], sync_status: &SyncStatus) -> String {
     let mut out = String::new();
     let sync_note = format_sync_note(sync_status);
     let _ = writeln!(out, "Recent sessions ({}){}:", sessions.len(), sync_note);
@@ -229,7 +266,7 @@ pub fn format_sessions_compact(sessions: &[SessionSummary], sync_status: &Value)
     out.trim_end().to_string()
 }
 
-pub fn format_sql_compact(result: &SqlQueryResult, sync_status: &Value) -> String {
+pub fn format_sql_compact(result: &SqlQueryResult, sync_status: &SyncStatus) -> String {
     let mut out = String::new();
     let trunc_note = if result.truncated {
         " [truncated at max_rows]"
@@ -262,25 +299,19 @@ fn format_sql_cell(value: &Value) -> String {
     }
 }
 
-fn format_sync_note(sync_status: &Value) -> String {
-    if sync_status.get("sync_in_progress").and_then(Value::as_bool) == Some(true) {
-        return " | sync=in_progress".to_string();
+fn format_sync_note(sync_status: &SyncStatus) -> String {
+    match sync_status {
+        SyncStatus::InProgress(_) => " | sync=in_progress".to_string(),
+        SyncStatus::SyncedRecently => String::new(),
+        SyncStatus::Completed(report) if report.budget_reached => format!(
+            " | sync=partial(+{}, rem={})",
+            report.events_inserted, report.remaining_files
+        ),
+        SyncStatus::Completed(report) if report.events_inserted > 0 => {
+            format!(" | sync=+{}", report.events_inserted)
+        }
+        SyncStatus::Completed(_) => String::new(),
     }
-    let inserted = sync_status
-        .get("events_inserted")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if sync_status.get("budget_reached").and_then(Value::as_bool) == Some(true) {
-        let rem = sync_status
-            .get("remaining_files")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        return format!(" | sync=partial(+{}, rem={})", inserted, rem);
-    }
-    if inserted > 0 {
-        return format!(" | sync=+{}", inserted);
-    }
-    String::new()
 }
 
 fn short_ts(ts: &str) -> String {
@@ -296,10 +327,6 @@ fn short_ts(ts: &str) -> String {
     }
 }
 
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
-}
-
 fn basename_or_tail(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
@@ -310,7 +337,7 @@ fn basename_or_tail(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ContextEvent;
+    use crate::domain::{ContextEvent, EventType, Role};
     use serde_json::json;
 
     fn sample_session(
@@ -333,7 +360,7 @@ mod tests {
 
     #[test]
     fn format_search_compact_covers_empty_or_fallback_subagent_and_sync_states() {
-        let empty = format_search_compact(&[], false, &json!({"sync_in_progress": true}));
+        let empty = format_search_compact(&[], false, &SyncStatus::InProgress("syncing"));
         assert_eq!(empty, "Found 0 hits | sync=in_progress");
         assert!(!empty.contains("Next:"));
 
@@ -346,28 +373,37 @@ mod tests {
             session_title: Some("Subtask".into()),
             project_path: Some("/repo/my_app/".into()),
             timestamp: "not-iso".into(),
-            role: "tool".into(),
-            event_type: "tool_result".into(),
+            role: Role::Tool,
+            event_type: EventType::ToolResult,
             tool_name: Some("run_command".into()),
             snippet: "build failed".into(),
             content_size: 400,
             truncated: true,
             score: 1.25,
-            raw_bm25: None,
-            age_days: None,
-            project_matched: false,
         };
 
         let partial = format_search_compact(
             std::slice::from_ref(&hit),
             true,
-            &json!({"budget_reached": true, "events_inserted": 5, "remaining_files": 3}),
+            &SyncStatus::Completed(SyncReport {
+                budget_reached: true,
+                events_inserted: 5,
+                remaining_files: 3,
+                ..Default::default()
+            }),
         );
         assert!(partial.contains("Found 1 hits (or_fallback) | sync=partial(+5, rem=3)"));
         assert!(partial.contains("#42 | not-iso | tool/tool_result(run_command) | sess=sess-abc [subagent] proj=my_app | ~100t | score=1.25 [trunc]"));
         assert!(partial.contains("Next: get_session_context"));
 
-        let inserted = format_search_compact(&[hit], false, &json!({"events_inserted": 7}));
+        let inserted = format_search_compact(
+            &[hit],
+            false,
+            &SyncStatus::Completed(SyncReport {
+                events_inserted: 7,
+                ..Default::default()
+            }),
+        );
         assert!(inserted.contains("Found 1 hits | sync=+7"));
     }
 
@@ -381,8 +417,8 @@ mod tests {
                     id: 1,
                     seq: 0,
                     timestamp: "2026-12-07T08:00:00Z".into(),
-                    role: "user".into(),
-                    event_type: "message".into(),
+                    role: Role::User,
+                    event_type: EventType::Message,
                     tool_name: None,
                     content: "before".into(),
                     is_anchor: false,
@@ -392,8 +428,8 @@ mod tests {
                     id: 2,
                     seq: 1,
                     timestamp: "2026-12-07T08:00:05Z".into(),
-                    role: "tool".into(),
-                    event_type: "tool_result".into(),
+                    role: Role::Tool,
+                    event_type: EventType::ToolResult,
                     tool_name: Some("grep".into()),
                     content: "matched".into(),
                     is_anchor: true,
@@ -421,8 +457,8 @@ mod tests {
                     source_agent: "antigravity".into(),
                     seq: 0,
                     timestamp: "2026-12-07T09:15:00Z".into(),
-                    role: "tool".into(),
-                    event_type: "tool_result".into(),
+                    role: Role::Tool,
+                    event_type: EventType::ToolResult,
                     tool_name: Some("read_file".into()),
                     content: "hello".into(),
                     total_chars: 100,
@@ -459,7 +495,7 @@ mod tests {
             sample_session(SessionKind::Subagent, Some("parent-abcdef1234"), None),
             sample_session(SessionKind::Subagent, None, Some("Orphan sub")),
         ];
-        let out = format_sessions_compact(&sessions, &json!({}));
+        let out = format_sessions_compact(&sessions, &SyncStatus::SyncedRecently);
         assert!(out.contains("Recent sessions (3):"));
         assert!(out.contains("proj=agent_memory | Main work"));
         assert!(out.contains("[sub<-parent-a] proj=agent_memory | (untitled)"));
@@ -478,7 +514,7 @@ mod tests {
             truncated: true,
             elapsed_ms: 4,
         };
-        let out = format_sql_compact(&res, &json!({}));
+        let out = format_sql_compact(&res, &SyncStatus::SyncedRecently);
         assert!(out.contains("Rows: 2 (4 ms) [truncated at max_rows]"));
         assert!(out.contains("id | note"));
         assert!(out.contains("1 | line1 line2"));

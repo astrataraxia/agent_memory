@@ -1,4 +1,5 @@
 pub mod query;
+pub mod report;
 pub mod sql;
 pub mod usage;
 pub mod writer;
@@ -12,9 +13,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: i32 = 5;
 
+enum DbBacking {
+    InMemory,
+    File(PathBuf),
+}
+
 pub struct Storage {
     conn: Connection,
-    db_path: PathBuf,
+    backing: DbBacking,
 }
 
 impl Storage {
@@ -35,7 +41,7 @@ impl Storage {
 
         Ok(Self {
             conn,
-            db_path: db_path.to_path_buf(),
+            backing: DbBacking::File(db_path.to_path_buf()),
         })
     }
 
@@ -45,7 +51,7 @@ impl Storage {
         migrate(&conn)?;
         Ok(Self {
             conn,
-            db_path: PathBuf::from(":memory:"),
+            backing: DbBacking::InMemory,
         })
     }
 
@@ -53,12 +59,19 @@ impl Storage {
         &self.conn
     }
 
-    pub fn conn_mut(&mut self) -> &mut Connection {
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
 
+    pub(crate) fn is_in_memory(&self) -> bool {
+        matches!(self.backing, DbBacking::InMemory)
+    }
+
     pub fn db_path(&self) -> &Path {
-        &self.db_path
+        match &self.backing {
+            DbBacking::InMemory => Path::new(":memory:"),
+            DbBacking::File(path) => path.as_path(),
+        }
     }
 
     pub fn delete_session(
@@ -155,10 +168,14 @@ impl Storage {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let db_size_bytes = fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        let db_path = self.db_path();
+        let db_size_bytes = match &self.backing {
+            DbBacking::InMemory => 0,
+            DbBacking::File(path) => fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        };
 
         Ok(DbStats {
-            db_path: self.db_path.display().to_string(),
+            db_path: db_path.display().to_string(),
             db_size_bytes,
             session_count,
             event_count,
@@ -272,7 +289,6 @@ fn migrate(conn: &Connection) -> Result<()> {
         .context("failed to execute initial SQLite schema migration")?;
         conn.execute("PRAGMA user_version = 1", [])?;
     } else if version == 1 {
-        // Idempotently ensure newer optional columns exist on pre-existing local DBs.
         ensure_column(conn, "events", "source_byte_offset", "INTEGER")?;
         ensure_column(conn, "ingest_cursors", "head_sha", "TEXT")?;
         ensure_column(conn, "ingest_cursors", "tail_sha", "TEXT")?;
@@ -360,7 +376,6 @@ mod tests {
             let conn = Connection::open(db_path).unwrap();
             configure_connection(&conn).unwrap();
             migrate(&conn).unwrap();
-            // Simulate a pre-existing v4 database with legacy curation & curated_memories objects.
             conn.execute_batch(
                 "
                 INSERT INTO sessions (session_id, source_agent, started_at, updated_at)

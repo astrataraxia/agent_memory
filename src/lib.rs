@@ -4,3 +4,4 @@ pub mod ingest;
 pub mod mcp;
 pub mod report;
 pub mod storage;
+pub mod text;

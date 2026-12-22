@@ -1,13 +1,10 @@
 use agent_memory::domain::{EventInput, EventType, Role, SearchQuery, SessionKind, SessionRecord};
-use agent_memory::ingest::normalize::{
-    normalize_cross_os_path, normalize_newlines, sanitize_single_line,
-};
 use agent_memory::ingest::redact::redact_secrets;
 use agent_memory::ingest::truncate::{
     ceil_char_boundary, floor_char_boundary, strip_base64_noise, truncate_head_tail,
 };
-use agent_memory::storage::query::tokenize_query;
 use agent_memory::storage::Storage;
+use agent_memory::text::{normalize_cross_os_path, normalize_newlines, sanitize_single_line};
 use proptest::prelude::*;
 
 proptest! {
@@ -85,15 +82,6 @@ proptest! {
         let once = redact_secrets(&s);
         let twice = redact_secrets(&once);
         prop_assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn prop_tokenize_query_no_empty_or_nul(q in "\\PC{0,128}") {
-        let tokens = tokenize_query(&q);
-        for tok in tokens {
-            prop_assert!(!tok.is_empty());
-            prop_assert!(!tok.contains('\0'));
-        }
     }
 
     #[test]

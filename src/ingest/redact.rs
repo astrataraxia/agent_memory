@@ -11,7 +11,6 @@ fn rules() -> &'static [RedactRule] {
     static RULES: OnceLock<Vec<RedactRule>> = OnceLock::new();
     RULES.get_or_init(|| {
         vec![
-            // Full PEM private key block
             RedactRule {
                 regex: Regex::new(
                     r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
@@ -19,7 +18,6 @@ fn rules() -> &'static [RedactRule] {
                 .unwrap(),
                 replacement: "[REDACTED_PRIVATE_KEY]",
             },
-            // Truncated/unclosed PEM private key (header followed by base64 key body lines)
             RedactRule {
                 regex: Regex::new(
                     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=]{16,})+",
@@ -27,7 +25,6 @@ fn rules() -> &'static [RedactRule] {
                 .unwrap(),
                 replacement: "[REDACTED_PRIVATE_KEY]",
             },
-            // Database / broker connection URLs with embedded credentials (preserve scheme/user/host)
             RedactRule {
                 regex: Regex::new(
                     r#"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://[^:\s/@]+:)([^@\s'"`]+)(@)"#,
@@ -35,13 +32,13 @@ fn rules() -> &'static [RedactRule] {
                 .unwrap(),
                 replacement: "${1}[REDACTED]${3}",
             },
-            // OpenAI / Anthropic / Stripe-style sk- keys
             RedactRule {
-                regex: Regex::new(r"\bsk-(?:proj-|ant-api\d*-|live-|test-)?[A-Za-z0-9_-]{20,}\b")
-                    .unwrap(),
+                regex: Regex::new(
+                    r"\b(?:sk-(?:proj-|ant-api\d*-|svcacct-|or-v1-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,})\b",
+                )
+                .unwrap(),
                 replacement: "[REDACTED_API_KEY]",
             },
-            // GitHub tokens
             RedactRule {
                 regex: Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
                 replacement: "[REDACTED_GITHUB_TOKEN]",
@@ -50,7 +47,6 @@ fn rules() -> &'static [RedactRule] {
                 regex: Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap(),
                 replacement: "[REDACTED_GITHUB_TOKEN]",
             },
-            // GitLab / npm / PyPI / HuggingFace tokens
             RedactRule {
                 regex: Regex::new(r"\bglpat-[A-Za-z0-9_-]{20,}\b").unwrap(),
                 replacement: "[REDACTED_GITLAB_TOKEN]",
@@ -67,27 +63,25 @@ fn rules() -> &'static [RedactRule] {
                 regex: Regex::new(r"\bhf_[A-Za-z0-9]{20,}\b").unwrap(),
                 replacement: "[REDACTED_HF_TOKEN]",
             },
-            // AWS Access Key IDs
             RedactRule {
                 regex: Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(),
                 replacement: "[REDACTED_AWS_KEY]",
             },
-            // Google API keys
             RedactRule {
                 regex: Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap(),
                 replacement: "[REDACTED_GOOGLE_API_KEY]",
             },
-            // Slack tokens
             RedactRule {
                 regex: Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b").unwrap(),
                 replacement: "[REDACTED_SLACK_TOKEN]",
             },
-            // Authorization headers (Bearer / Basic)
             RedactRule {
-                regex: Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{24,}\b").unwrap(),
-                replacement: "$1 [REDACTED_TOKEN]",
+                regex: Regex::new(
+                    r"(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]{24,}([^A-Za-z0-9._~+/=-]|$)",
+                )
+                .unwrap(),
+                replacement: "$1$2[REDACTED_TOKEN]$3",
             },
-            // Standalone JWTs (header.payload.signature)
             RedactRule {
                 regex: Regex::new(
                     r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
@@ -95,10 +89,9 @@ fn rules() -> &'static [RedactRule] {
                 .unwrap(),
                 replacement: "[REDACTED_JWT]",
             },
-            // Prefixed or bare .env / config secret assignments (skips env var refs $VAR and function calls)
             RedactRule {
                 regex: Regex::new(
-                    r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(\s*[:=]\s*["']?)([^\[\$\(\s"',;}{][^\s"',;}{()]{7,})(["']?(?:[\s,;}\r\n]|$))"#,
+                    r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(["']?\s*[:=]\s*["']?)([^\[\$\(\s"',;}{][^\s"',;}{()]{7,})(["']?(?:[\s,;})\r\n]|$))"#,
                 )
                 .unwrap(),
                 replacement: "$1$2[REDACTED]$4",
@@ -201,6 +194,41 @@ mod tests {
         assert!(out.contains("REDIS_PASSWORD=[REDACTED]"));
         assert!(!out.contains("wJalrXUtnFEMI"));
         assert!(!out.contains("super_secret_jwt_signing_key"));
+    }
+
+    #[test]
+    fn redacts_json_secrets_padded_basic_auth_and_stripe_underscore_keys() {
+        let input = concat!(
+            r#"run_command({"api_key":"my_very_long_secret_value_999","password":"SuperSecretPassword987654"})"#,
+            "\n",
+            r#"{"client_secret": "live_secret_value_12345678", "access_token": "tok_abcdefgh1234567890"}"#,
+            "\n",
+            "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ==\n",
+            "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Njc4OTA=\n",
+            "STRIPE=sk_",
+            "live_51H1234567890abcdefghijklmno\n",
+            "STRIPE_TEST=sk_",
+            "test_51H1234567890abcdefghijklmno\n",
+        );
+        let out = redact_secrets(input);
+        assert!(out.contains(r#""api_key":"[REDACTED]""#), "{}", out);
+        assert!(out.contains(r#""password":"[REDACTED]""#), "{}", out);
+        assert!(out.contains(r#""client_secret": "[REDACTED]""#), "{}", out);
+        assert!(out.contains(r#""access_token": "[REDACTED]""#), "{}", out);
+        assert!(!out.contains("my_very_long_secret_value_999"));
+        assert!(!out.contains("SuperSecretPassword987654"));
+        assert!(!out.contains("live_secret_value_12345678"));
+        assert!(!out.contains("tok_abcdefgh1234567890"));
+        assert!(
+            out.contains(
+                "Authorization: Basic [REDACTED_TOKEN]\nAuthorization: Basic [REDACTED_TOKEN]\n"
+            ),
+            "{}",
+            out
+        );
+        assert!(!out.contains("dXNlcjpwYXNzd29yZA"));
+        assert!(out.contains("STRIPE=[REDACTED_API_KEY]\n"), "{}", out);
+        assert!(out.contains("STRIPE_TEST=[REDACTED_API_KEY]\n"), "{}", out);
     }
 
     #[test]

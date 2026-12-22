@@ -103,7 +103,10 @@ fn search_quality_eval_harness_recall_and_mrr() {
             .position(|h| {
                 h.session_id == case.expected_session
                     && h.snippet.to_ascii_lowercase().contains(&sub_lower)
-                    && case.expected_role.as_deref().is_none_or(|r| h.role == r)
+                    && case
+                        .expected_role
+                        .as_deref()
+                        .is_none_or(|r| h.role.as_str() == r)
             })
             .or_else(|| {
                 hits.iter().position(|h| {

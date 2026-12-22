@@ -1,5 +1,5 @@
 use crate::domain::{
-    AgentUsageCount, SearchHit, ToolUsageCount, UsageCandidateFeature, UsageSummary,
+    AgentUsageCount, SearchResult, ToolUsageCount, UsageCandidateFeature, UsageSummary,
     CLI_TOOL_SEARCH, TOOL_SEARCH_MEMORY,
 };
 use crate::storage::Storage;
@@ -48,6 +48,24 @@ pub fn parse_since_seconds(spec: &str) -> Result<Option<i64>> {
         .ok_or_else(|| anyhow!("--since duration '{}' overflows", spec))
 }
 
+pub(crate) fn since_where_clause(
+    since_secs: Option<i64>,
+    column: &str,
+    param_idx: usize,
+    leading_keyword: &str,
+) -> (String, Option<Value>) {
+    match since_secs {
+        Some(secs) => (
+            format!(
+                "{} {} >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?{})",
+                leading_keyword, column, param_idx
+            ),
+            Some(Value::Text(format!("-{} seconds", secs))),
+        ),
+        None => (String::new(), None),
+    }
+}
+
 impl Storage {
     /// Records a search invocation along with compact candidate feature snapshots
     /// (never storing result body text or snippets).
@@ -56,29 +74,14 @@ impl Storage {
         caller_agent: &str,
         tool_name: &str,
         query: &str,
-        hits: &[SearchHit],
-        relaxed_or: bool,
+        result: &SearchResult,
         latency_ms: u64,
     ) -> Result<i64> {
-        let features: Vec<UsageCandidateFeature> = hits
-            .iter()
-            .take(MAX_LOGGED_CANDIDATES)
-            .enumerate()
-            .map(|(rank, h)| UsageCandidateFeature {
-                event_id: h.event_id,
-                rank,
-                score: h.score,
-                bm25: h.raw_bm25,
-                role: h.role.clone(),
-                event_type: h.event_type.clone(),
-                age_days: h.age_days,
-                project_match: h.project_matched,
-            })
-            .collect();
-
-        let candidates_json = serde_json::to_string(&features)?;
+        let candidates_json = serde_json::to_string(
+            &result.candidates[..result.candidates.len().min(MAX_LOGGED_CANDIDATES)],
+        )?;
         let latency_i64 = i64::try_from(latency_ms).unwrap_or(i64::MAX);
-        let result_count = hits.len() as i64;
+        let result_count = result.hits.len() as i64;
 
         self.conn().execute(
             "INSERT INTO usage_log (
@@ -94,7 +97,7 @@ impl Storage {
                 query,
                 result_count,
                 latency_i64,
-                i64::from(relaxed_or),
+                i64::from(result.relaxed_or),
                 candidates_json
             ],
         )?;
@@ -165,15 +168,16 @@ impl Storage {
     }
 
     fn find_recent_matching_search(&self, target_ids: &HashSet<i64>) -> Result<Option<i64>> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT id, candidates_json
              FROM usage_log
-             WHERE tool_name IN ('search_memory', 'cli_search')
+             WHERE tool_name IN ('{}', '{}')
                AND ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')
                AND candidates_json IS NOT NULL
              ORDER BY id DESC
              LIMIT 20",
-        )?;
+            TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH
+        ))?;
 
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -192,13 +196,7 @@ impl Storage {
     /// Aggregates local usage metrics and implicit follow-up quality over `since_spec`.
     pub fn usage_summary(&self, since_spec: &str) -> Result<UsageSummary> {
         let since_secs = parse_since_seconds(since_spec)?;
-        let (where_clause, bind_param): (&str, Option<Value>) = match since_secs {
-            Some(secs) => (
-                "WHERE ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)",
-                Some(Value::Text(format!("-{} seconds", secs))),
-            ),
-            None => ("", None),
-        };
+        let (where_clause, bind_param) = since_where_clause(since_secs, "ts", 1, "WHERE");
 
         let sql = format!(
             "SELECT id, caller_agent, tool_name, query, result_count, latency_ms,
@@ -438,17 +436,9 @@ mod tests {
         assert_eq!(res.hits.len(), 2);
 
         let search_id = storage
-            .record_search_usage(
-                "mcp",
-                "search_memory",
-                "SQLite",
-                &res.hits,
-                res.relaxed_or,
-                12,
-            )
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "SQLite", &res, 12)
             .unwrap();
 
-        // Privacy check: candidates_json must not contain event content/snippet
         let raw_cands: String = storage
             .conn()
             .query_row(
@@ -460,18 +450,21 @@ mod tests {
         assert!(!raw_cands.contains("SECRET_SNIPPET_NEVER_LOGGED"));
         assert!(!raw_cands.contains("SECRET_ANSWER_NEVER_LOGGED"));
 
-        // Follow up on rank-1 hit (index 1 -> MRR contribution 0.5)
         let second_id = res.hits[1].event_id;
         storage
             .record_followup_usage("mcp", "get_event_detail", &[second_id], 1, 4)
             .unwrap();
 
-        // Zero-result search + repeated query
+        let empty_res = SearchResult {
+            hits: Vec::new(),
+            relaxed_or: false,
+            candidates: Vec::new(),
+        };
         storage
-            .record_search_usage("mcp", "search_memory", "nonexistent_xyz", &[], false, 3)
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "nonexistent_xyz", &empty_res, 3)
             .unwrap();
         storage
-            .record_search_usage("mcp", "search_memory", " sqlite ", &res.hits, false, 8)
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, " sqlite ", &res, 8)
             .unwrap();
 
         let summary = storage.usage_summary("7d").unwrap();
@@ -556,14 +549,12 @@ mod tests {
     fn usage_summary_empty_and_unmatched_followup_never_corrupts_mrr() {
         let storage = seed_storage();
 
-        // Empty usage_log -> zero rates, no NaN, follow_up_mrr is None
         let empty = storage.usage_summary("7d").unwrap();
         assert_eq!(empty.total_calls, 0);
         assert_eq!(empty.zero_result_rate, 0.0);
         assert_eq!(empty.follow_up_rate, 0.0);
         assert!(empty.follow_up_mrr.is_none());
 
-        // Search returns events [1, 2], but follow-up accesses unrelated event_id 9999
         let res = storage
             .search_with_meta(&SearchQuery {
                 query: "SQLite".into(),
@@ -572,7 +563,7 @@ mod tests {
             })
             .unwrap();
         storage
-            .record_search_usage("mcp", "search_memory", "SQLite", &res.hits, false, 5)
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "SQLite", &res, 5)
             .unwrap();
         storage
             .record_followup_usage("mcp", "get_event_detail", &[9999], 0, 2)
@@ -584,7 +575,6 @@ mod tests {
         assert_eq!(summary.followed_up_searches, 0);
         assert!(summary.follow_up_mrr.is_none());
 
-        // Extra parse_since_seconds edge cases (whitespace, uppercase, overflow, bad unit)
         assert_eq!(parse_since_seconds("  7D ").unwrap(), Some(7 * 86_400));
         assert!(parse_since_seconds("7x").is_err());
         assert!(parse_since_seconds("999999999999999999999999d").is_err());

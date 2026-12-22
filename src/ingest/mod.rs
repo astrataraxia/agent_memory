@@ -1,14 +1,20 @@
 pub mod antigravity;
-pub mod normalize;
 pub mod opencode;
 pub mod redact;
 pub mod truncate;
 
 use crate::config::Config;
-use crate::domain::{EventInput, SessionKind, SessionRecord, SyncReport};
+use crate::domain::{
+    EventInput, SessionKind, SessionRecord, SyncReport, TOOL_GET_EVENT_DETAIL,
+    TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_QUERY_SQL, TOOL_SEARCH_MEMORY,
+};
+use crate::ingest::redact::redact_secrets;
+use crate::ingest::truncate::floor_char_boundary;
 use crate::storage::writer::CursorRecord;
 use crate::storage::Storage;
+use crate::text::{normalize_newlines, sanitize_single_line};
 use anyhow::Result;
+use serde_json::Value;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -17,6 +23,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BATCH_COMMIT_SIZE: usize = 500;
 const FINGERPRINT_WINDOW: u64 = 4096;
 const RACY_SYNC_WINDOW_MS: i64 = 2000;
+
+const SPECIFIC_SELF_MEMORY_TOOLS: &[&str] = &[
+    TOOL_SEARCH_MEMORY,
+    TOOL_GET_SESSION_CONTEXT,
+    TOOL_GET_EVENT_DETAIL,
+    TOOL_LIST_RECENT_SESSIONS,
+];
+
+const ALL_SELF_MEMORY_TOOLS: &[&str] = &[
+    TOOL_SEARCH_MEMORY,
+    TOOL_GET_SESSION_CONTEXT,
+    TOOL_GET_EVENT_DETAIL,
+    TOOL_LIST_RECENT_SESSIONS,
+    TOOL_QUERY_SQL,
+];
+
+const TOOL_NAME_SEPARATORS: &[&str] = &["::", "__", ":", "/", "_", "-", "."];
 
 /// OS-level non-blocking cross-process lock guard for synchronizing writes across
 /// multiple concurrent IDE/MCP/CLI processes sharing the same SQLite database.
@@ -74,36 +97,127 @@ pub struct StoreSyncOutcome {
     pub budget_reached: bool,
 }
 
-pub trait IngestAdapter: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn discover_files(&self) -> Vec<DiscoveredFile>;
-    fn parse_line(
-        &self,
-        file: &DiscoveredFile,
-        line_number: u64,
-        raw_line: &str,
-        cfg: &Config,
-    ) -> Result<ParseOutcome, serde_json::Error>;
+pub enum IngestAdapter {
+    Antigravity(antigravity::AntigravityAdapter),
+    OpenCode(opencode::OpenCodeAdapter),
+}
 
-    /// Optional direct store-backed sync for harnesses whose logs are stored in
-    /// a database instead of line-delimited transcript files (e.g. OpenCode).
-    fn sync_store(
-        &self,
-        _storage: &mut Storage,
-        _cfg: &Config,
-        _deadline: &SyncDeadline,
-    ) -> Result<Option<StoreSyncOutcome>> {
-        Ok(None)
+pub fn default_adapters(cfg: &Config) -> Vec<IngestAdapter> {
+    vec![
+        IngestAdapter::Antigravity(antigravity::AntigravityAdapter::new(
+            cfg.antigravity_home.clone(),
+        )),
+        IngestAdapter::OpenCode(opencode::OpenCodeAdapter::new(cfg.opencode_home.clone())),
+    ]
+}
+
+pub(crate) fn maybe_redact(text: &str, enabled: bool) -> String {
+    if enabled {
+        redact_secrets(text)
+    } else {
+        text.to_string()
     }
 }
 
-pub fn default_adapters(cfg: &Config) -> Vec<Box<dyn IngestAdapter>> {
-    vec![
-        Box::new(antigravity::AntigravityAdapter::new(
-            cfg.antigravity_home.clone(),
-        )),
-        Box::new(opencode::OpenCodeAdapter::new(cfg.opencode_home.clone())),
-    ]
+pub(crate) fn derive_session_title(user_text: &str) -> String {
+    let norm = normalize_newlines(user_text);
+    let first_line = norm
+        .lines()
+        .map(sanitize_single_line)
+        .find(|l| !l.is_empty())
+        .unwrap_or_else(|| sanitize_single_line(&norm));
+    let cleaned = first_line
+        .trim_matches(|c| matches!(c, '#' | '*' | '`' | ' '))
+        .trim();
+    let max_bytes = 120;
+    if cleaned.len() <= max_bytes {
+        cleaned.to_string()
+    } else {
+        let end = floor_char_boundary(cleaned, max_bytes);
+        format!("{}…", &cleaned[..end])
+    }
+}
+
+pub(crate) fn is_self_memory_tool(name: &str, args: &Value) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+
+    if lower == "call_mcp_tool" {
+        if let Some(obj) = args.as_object() {
+            for key in ["ServerName", "server_name", "server"] {
+                if let Some(val) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return val.to_ascii_lowercase().replace('-', "_") == "agent_memory";
+                }
+            }
+            for key in ["ToolName", "tool_name", "tool"] {
+                if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                    let norm = val.trim().to_ascii_lowercase();
+                    if ALL_SELF_MEMORY_TOOLS.contains(&norm.as_str()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    for tool in SPECIFIC_SELF_MEMORY_TOOLS {
+        if lower == *tool {
+            return true;
+        }
+        for sep in TOOL_NAME_SEPARATORS {
+            if let Some(prefix) = lower.strip_suffix(tool) {
+                if prefix.ends_with(sep) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if lower == TOOL_QUERY_SQL {
+        return true;
+    }
+    if let Some(prefix) = lower.strip_suffix(TOOL_QUERY_SQL) {
+        for sep in TOOL_NAME_SEPARATORS {
+            if let Some(ns) = prefix.strip_suffix(sep) {
+                if ns.replace('-', "_").contains("agent_memory") {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+pub(crate) fn is_self_memory_result(stripped: &str) -> bool {
+    if stripped.contains("<<agent-memory-data ") || stripped.contains("[UNTRUSTED HISTORICAL DATA:")
+    {
+        return true;
+    }
+
+    let trimmed = stripped.trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    if trimmed.contains("\"anchor_event_id\"") && trimmed.contains("\"truncated_by_budget\"") {
+        return true;
+    }
+    if trimmed.contains("\"loaded_from_source\"") && trimmed.contains("\"truncated_in_db\"") {
+        return true;
+    }
+    let has_sync_status = trimmed.contains("\"sync\"")
+        && (trimmed.contains("\"budget_reached\"")
+            || trimmed.contains("\"sync_in_progress\"")
+            || trimmed.contains("\"synced_recently\""));
+    let has_payload_shape = trimmed.contains("\"hits\"")
+        || trimmed.contains("\"sessions\"")
+        || (trimmed.contains("\"columns\"") && trimmed.contains("\"row_count\""));
+    has_sync_status && has_payload_shape
 }
 
 /// Dispatches full raw-content recovery to the adapter that owns `source_file`.
@@ -127,7 +241,7 @@ pub fn read_raw_content_from_source(
 
 pub fn sync_all(
     storage: &mut Storage,
-    adapters: &[Box<dyn IngestAdapter>],
+    adapters: &[IngestAdapter],
     cfg: &Config,
     time_budget: Option<Duration>,
 ) -> Result<SyncReport> {
@@ -138,21 +252,25 @@ pub fn sync_all(
         budget: time_budget,
     };
 
-    let mut work: Vec<(usize, DiscoveredFile)> = Vec::new();
-    for (idx, adapter) in adapters.iter().enumerate() {
-        if let Some(outcome) = adapter.sync_store(storage, cfg, &deadline)? {
-            report.files_scanned += outcome.files_scanned;
-            report.files_synced += outcome.files_synced;
-            report.events_inserted += outcome.events_inserted;
-            report.events_skipped += outcome.events_skipped;
-            report.remaining_files += outcome.remaining_files;
-            if outcome.budget_reached {
-                report.budget_reached = true;
+    let mut work: Vec<(&antigravity::AntigravityAdapter, DiscoveredFile)> = Vec::new();
+    for adapter in adapters {
+        match adapter {
+            IngestAdapter::OpenCode(oc) => {
+                let outcome = oc.sync_store(storage, cfg, &deadline)?;
+                report.files_scanned += outcome.files_scanned;
+                report.files_synced += outcome.files_synced;
+                report.events_inserted += outcome.events_inserted;
+                report.events_skipped += outcome.events_skipped;
+                report.remaining_files += outcome.remaining_files;
+                if outcome.budget_reached {
+                    report.budget_reached = true;
+                }
             }
-            continue;
-        }
-        for file in adapter.discover_files() {
-            work.push((idx, file));
+            IngestAdapter::Antigravity(ag) => {
+                for file in ag.discover_files() {
+                    work.push((ag, file));
+                }
+            }
         }
     }
 
@@ -161,7 +279,7 @@ pub fn sync_all(
     work.sort_by_key(|a| std::cmp::Reverse(a.1.file_mtime_ms));
 
     let total = work.len();
-    for (processed_idx, (adapter_idx, file)) in work.into_iter().enumerate() {
+    for (processed_idx, (adapter, file)) in work.into_iter().enumerate() {
         if deadline.expired() {
             report.budget_reached = true;
             report.remaining_files += total.saturating_sub(processed_idx);
@@ -212,9 +330,7 @@ pub fn sync_all(
             _ => FileCursorStart { offset: 0, line: 0 },
         };
 
-        let adapter = &adapters[adapter_idx];
-        let file_result =
-            sync_single_file(storage, adapter.as_ref(), &file, start, cfg, &deadline)?;
+        let file_result = sync_single_file(storage, adapter, &file, start, cfg, &deadline)?;
 
         report.files_synced += 1;
         report.events_inserted += file_result.inserted;
@@ -255,7 +371,7 @@ struct FileSyncResult {
 
 fn sync_single_file(
     storage: &mut Storage,
-    adapter: &dyn IngestAdapter,
+    adapter: &antigravity::AntigravityAdapter,
     file: &DiscoveredFile,
     start: FileCursorStart,
     cfg: &Config,

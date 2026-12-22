@@ -1,16 +1,29 @@
 use crate::domain::{
-    ContextEvent, EventDetailResult, EventRow, ListSessionsQuery, SearchHit, SearchQuery,
-    SearchResult, SessionContextResult, SessionKind, SessionSummary, SortOrder,
+    ContextEvent, EventDetailResult, EventRow, EventType, ListSessionsQuery, Role, SearchHit,
+    SearchQuery, SearchResult, SessionContextResult, SessionKind, SessionSummary, SortOrder,
+    UsageCandidateFeature,
 };
-use crate::ingest::normalize::{normalize_cross_os_path, sanitize_single_line};
 use crate::storage::Storage;
+use crate::text::{normalize_cross_os_path, sanitize_single_line};
 use anyhow::{anyhow, Result};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, OptionalExtension};
-use std::collections::HashMap;
+use std::str::FromStr;
 
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const MAX_SEARCH_LIMIT: usize = 50;
+const MAX_CONTEXT_WINDOW: usize = 30;
+const MIN_CONTEXT_CHARS: usize = 500;
+const MAX_CONTEXT_CHARS: usize = 32_000;
+
+fn parse_db_enum<T: FromStr>(col_idx: usize, raw: String) -> rusqlite::Result<T>
+where
+    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    raw.parse::<T>().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(col_idx, rusqlite::types::Type::Text, err.into())
+    })
+}
 
 impl Storage {
     pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>> {
@@ -19,24 +32,38 @@ impl Storage {
 
     pub fn search_with_meta(&self, q: &SearchQuery) -> Result<SearchResult> {
         let parsed = parse_query(&q.query);
-        let hits = self.execute_search(q, &parsed, false)?;
+        let (hits, candidates) = self.execute_search(q, &parsed, false)?;
 
         let total_positive = parsed.positive_fts.len() + parsed.positive_short.len();
         let can_relax = (parsed.positive_fts.len() >= 2 && parsed.positive_short.is_empty())
             || total_positive >= 3;
 
         if hits.is_empty() && can_relax {
-            let fallback_hits = self.execute_search(q, &parsed, true)?;
+            let (mut fallback_hits, mut fallback_cands) = self.execute_search(q, &parsed, true)?;
+            if fallback_hits.is_empty()
+                && !parsed.positive_fts.is_empty()
+                && !parsed.positive_short.is_empty()
+            {
+                let short_only = ParsedQuery {
+                    positive_fts: Vec::new(),
+                    positive_short: parsed.positive_short.clone(),
+                    negatives: parsed.negatives.clone(),
+                    all_positive: parsed.all_positive.clone(),
+                };
+                (fallback_hits, fallback_cands) = self.execute_search(q, &short_only, true)?;
+            }
             let relaxed_or = !fallback_hits.is_empty();
             return Ok(SearchResult {
                 hits: fallback_hits,
                 relaxed_or,
+                candidates: fallback_cands,
             });
         }
 
         Ok(SearchResult {
             hits,
             relaxed_or: false,
+            candidates,
         })
     }
 
@@ -45,14 +72,22 @@ impl Storage {
         q: &SearchQuery,
         parsed: &ParsedQuery,
         relax_or: bool,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<(Vec<SearchHit>, Vec<UsageCandidateFeature>)> {
         let limit = if q.limit == 0 {
             DEFAULT_SEARCH_LIMIT
         } else {
             q.limit.min(MAX_SEARCH_LIMIT)
         };
+        let offset_i64 = i64::try_from(q.offset).unwrap_or(i64::MAX);
 
-        let mut sql = String::new();
+        if let Some(sids) = q.session_ids.as_deref() {
+            if sids.is_empty() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+        }
+
+        let mut base_sql = String::new();
+        let mut cte_prefix = String::new();
         let mut bind_values: Vec<Value> = Vec::new();
         let use_fts = !parsed.positive_fts.is_empty();
 
@@ -65,13 +100,15 @@ impl Storage {
                 .collect::<Vec<_>>()
                 .join(fts_joiner);
 
-            sql.push_str(
-                "WITH fts_matches AS MATERIALIZED (
+            cte_prefix.push_str(
+                "fts_matches AS MATERIALIZED (
                     SELECT rowid, bm25(events_fts) AS raw_bm25
                     FROM events_fts
                     WHERE events_fts MATCH ?
-                 )
-                 SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
+                 )",
+            );
+            base_sql.push_str(
+                "SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
                         s.title, s.project_path,
                         e.timestamp, e.role, e.event_type, e.tool_name,
                         e.content AS raw_content,
@@ -84,7 +121,7 @@ impl Storage {
             bind_values.push(Value::Text(fts_match));
 
             if let Some(first_tok) = parsed.all_positive.first() {
-                sql.push_str(
+                base_sql.push_str(
                     " * CASE WHEN INSTR(LOWER(COALESCE(s.title, '')), LOWER(?)) > 0 THEN 1.2 ELSE 1.0 END",
                 );
                 bind_values.push(Value::Text(first_tok.clone()));
@@ -96,7 +133,7 @@ impl Storage {
                 {
                     let norm_boost = normalize_cross_os_path(boost_proj);
                     if !norm_boost.is_empty() {
-                        sql.push_str(
+                        base_sql.push_str(
                             " * CASE WHEN LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\' THEN 1.5 ELSE 1.0 END",
                         );
                         bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_boost))));
@@ -105,10 +142,10 @@ impl Storage {
             }
 
             if relax_or {
-                sql.push_str(" * 0.5");
+                base_sql.push_str(" * 0.5");
             }
 
-            sql.push_str(
+            base_sql.push_str(
                 ") AS score,
                  ABS(fts_matches.raw_bm25) AS raw_bm25,
                  MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
@@ -118,7 +155,7 @@ impl Storage {
                  WHERE 1=1",
             );
         } else {
-            sql.push_str(
+            base_sql.push_str(
                 "SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
                         s.title, s.project_path,
                         e.timestamp, e.role, e.event_type, e.tool_name,
@@ -136,46 +173,42 @@ impl Storage {
 
         if !relax_or {
             for short_tok in &parsed.positive_short {
-                sql.push_str(" AND LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                base_sql.push_str(" AND LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
                 bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
             }
         } else if !parsed.positive_short.is_empty() && !use_fts {
-            sql.push_str(" AND (");
+            base_sql.push_str(" AND (");
             for (idx, short_tok) in parsed.positive_short.iter().enumerate() {
                 if idx > 0 {
-                    sql.push_str(" OR ");
+                    base_sql.push_str(" OR ");
                 }
-                sql.push_str("LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                base_sql.push_str("LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
                 bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
             }
-            sql.push(')');
+            base_sql.push(')');
         }
 
         for neg_tok in &parsed.negatives {
-            sql.push_str(" AND LOWER(e.content) NOT LIKE LOWER(?) ESCAPE '\\'");
+            base_sql.push_str(" AND LOWER(e.content) NOT LIKE LOWER(?) ESCAPE '\\'");
             bind_values.push(Value::Text(format!("%{}%", escape_like(neg_tok))));
         }
 
         if let Some(agent) = q.source_agent.as_deref().filter(|s| !s.is_empty()) {
-            sql.push_str(" AND s.source_agent = ?");
+            base_sql.push_str(" AND s.source_agent = ?");
             bind_values.push(Value::Text(agent.to_string()));
         }
 
         if let Some(project) = q.project.as_deref().filter(|s| !s.is_empty()) {
             let norm_proj = normalize_cross_os_path(project);
             if !norm_proj.is_empty() {
-                sql.push_str(" AND LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\'");
+                base_sql
+                    .push_str(" AND LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\'");
                 bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_proj))));
             }
         }
 
         if !q.include_subagents {
-            sql.push_str(" AND s.session_kind = 'user'");
-        }
-
-        if let Some(session_id) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
-            sql.push_str(" AND e.session_id = ?");
-            bind_values.push(Value::Text(session_id.to_string()));
+            base_sql.push_str(" AND s.session_kind = 'user'");
         }
 
         let filtered_session_ids: Vec<&str> = q
@@ -187,63 +220,88 @@ impl Storage {
             .filter(|s| !s.is_empty())
             .collect();
         if !filtered_session_ids.is_empty() {
-            sql.push_str(" AND e.session_id IN (");
+            base_sql.push_str(" AND e.session_id IN (");
             for (idx, sid) in filtered_session_ids.iter().enumerate() {
                 if idx > 0 {
-                    sql.push_str(", ");
+                    base_sql.push_str(", ");
                 }
-                sql.push('?');
+                base_sql.push('?');
                 bind_values.push(Value::Text((*sid).to_string()));
             }
-            sql.push(')');
+            base_sql.push(')');
         }
 
         if let Some(role) = q.role {
-            sql.push_str(" AND e.role = ?");
+            base_sql.push_str(" AND e.role = ?");
             bind_values.push(Value::Text(role.as_str().to_string()));
         }
 
         if let Some(event_type) = q.event_type {
-            sql.push_str(" AND e.event_type = ?");
+            base_sql.push_str(" AND e.event_type = ?");
             bind_values.push(Value::Text(event_type.as_str().to_string()));
         }
 
         if let Some(date_from) = q.date_from.as_deref().filter(|s| !s.is_empty()) {
-            sql.push_str(" AND e.timestamp >= ?");
+            base_sql.push_str(" AND e.timestamp >= ?");
             bind_values.push(Value::Text(date_from.to_string()));
         }
 
         if let Some(date_to) = q.date_to.as_deref().filter(|s| !s.is_empty()) {
-            sql.push_str(" AND e.timestamp <= ?");
+            base_sql.push_str(" AND e.timestamp <= ?");
             bind_values.push(Value::Text(inclusive_date_upper_bound(date_to)));
         }
 
-        match (use_fts, q.sort) {
-            (true, SortOrder::Relevance) => {
-                sql.push_str(" ORDER BY score DESC, e.timestamp DESC, e.id DESC");
-            }
-            _ => {
-                sql.push_str(" ORDER BY e.timestamp DESC, e.id DESC");
-            }
-        }
+        let order_clause = match (use_fts, q.sort) {
+            (true, SortOrder::Relevance) => "score DESC, timestamp DESC, id DESC",
+            _ => "timestamp DESC, id DESC",
+        };
 
-        let single_session_scope = q.session_id.as_deref().is_some_and(|s| !s.is_empty())
-            || filtered_session_ids.len() == 1;
+        let single_session_scope = filtered_session_ids.len() == 1;
         let per_session_cap = if single_session_scope {
             None
         } else {
             q.max_per_session.filter(|&n| n > 0)
         };
-        let target_total = limit.saturating_add(q.offset);
-        if let Some(_cap) = per_session_cap {
-            let fetch_limit = target_total.saturating_mul(6).clamp(60, 500);
-            sql.push_str(" LIMIT ?");
-            bind_values.push(Value::Integer(fetch_limit as i64));
-        } else {
-            sql.push_str(" LIMIT ? OFFSET ?");
+
+        let sql = if let Some(cap) = per_session_cap {
+            let mut s = String::from("WITH ");
+            if !cte_prefix.is_empty() {
+                s.push_str(&cte_prefix);
+                s.push_str(", ");
+            }
+            s.push_str("base AS (");
+            s.push_str(&base_sql);
+            s.push_str(
+                "), ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ",
+            );
+            s.push_str(order_clause);
+            s.push_str(
+                ") AS rn FROM base) SELECT id, session_id, source_agent, session_kind, parent_session_id,
+                 title, project_path, timestamp, role, event_type, tool_name, raw_content,
+                 content_size, truncated, score, raw_bm25, age_days
+                 FROM ranked WHERE rn <= ? ORDER BY ",
+            );
+            s.push_str(order_clause);
+            s.push_str(" LIMIT ? OFFSET ?");
+            bind_values.push(Value::Integer(i64::try_from(cap).unwrap_or(i64::MAX)));
             bind_values.push(Value::Integer(limit as i64));
-            bind_values.push(Value::Integer(q.offset as i64));
-        }
+            bind_values.push(Value::Integer(offset_i64));
+            s
+        } else {
+            let mut s = String::new();
+            if !cte_prefix.is_empty() {
+                s.push_str("WITH ");
+                s.push_str(&cte_prefix);
+                s.push(' ');
+            }
+            s.push_str(&base_sql);
+            s.push_str(" ORDER BY ");
+            s.push_str(order_clause);
+            s.push_str(" LIMIT ? OFFSET ?");
+            bind_values.push(Value::Integer(limit as i64));
+            bind_values.push(Value::Integer(offset_i64));
+            s
+        };
 
         let target_project = q
             .project
@@ -255,12 +313,14 @@ impl Storage {
             .map(|s| s.to_ascii_lowercase());
 
         let mut stmt = self.conn().prepare(&sql)?;
-        let raw_rows = stmt
+        let pairs = stmt
             .query_map(params_from_iter(bind_values.iter()), |row| {
                 let raw_content: String = row.get(11)?;
                 let kind_str: String = row.get(3)?;
+                let role_str: String = row.get(8)?;
+                let event_type_str: String = row.get(9)?;
                 let project_path: Option<String> = row.get(6)?;
-                let project_matched = target_project
+                let project_match = target_project
                     .as_deref()
                     .zip(project_path.as_deref())
                     .is_some_and(|(target, actual)| {
@@ -269,8 +329,15 @@ impl Storage {
                             .contains(target)
                     });
                 let snippet = build_excerpt(&raw_content, &parsed.all_positive, 260);
-                Ok(SearchHit {
-                    event_id: row.get(0)?,
+                let event_id: i64 = row.get(0)?;
+                let role: Role = parse_db_enum(8, role_str)?;
+                let event_type: EventType = parse_db_enum(9, event_type_str)?;
+                let score: f64 = row.get(14)?;
+                let bm25: Option<f64> = row.get(15)?;
+                let age_days: Option<f64> = row.get(16)?;
+
+                let hit = SearchHit {
+                    event_id,
                     session_id: row.get(1)?,
                     source_agent: row.get(2)?,
                     session_kind: kind_str.parse().unwrap_or(SessionKind::User),
@@ -278,39 +345,37 @@ impl Storage {
                     session_title: row.get(5)?,
                     project_path,
                     timestamp: row.get(7)?,
-                    role: row.get(8)?,
-                    event_type: row.get(9)?,
+                    role,
+                    event_type,
                     tool_name: row.get(10)?,
                     snippet,
                     content_size: row.get(12)?,
                     truncated: row.get::<_, i64>(13)? != 0,
-                    score: row.get(14)?,
-                    raw_bm25: row.get(15)?,
-                    age_days: row.get(16)?,
-                    project_matched,
-                })
+                    score,
+                };
+                let candidate = UsageCandidateFeature {
+                    event_id,
+                    rank: 0,
+                    score,
+                    bm25,
+                    role,
+                    event_type,
+                    age_days,
+                    project_match,
+                };
+                Ok((hit, candidate))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let rows = if let Some(cap) = per_session_cap {
-            let mut per_session: HashMap<String, usize> = HashMap::new();
-            let mut filtered = Vec::with_capacity(target_total.min(raw_rows.len()));
-            for hit in raw_rows {
-                let count = per_session.entry(hit.session_id.clone()).or_insert(0);
-                if *count < cap {
-                    *count += 1;
-                    filtered.push(hit);
-                    if filtered.len() >= target_total {
-                        break;
-                    }
-                }
-            }
-            filtered.into_iter().skip(q.offset).take(limit).collect()
-        } else {
-            raw_rows
-        };
+        let mut hits = Vec::with_capacity(pairs.len());
+        let mut candidates = Vec::with_capacity(pairs.len());
+        for (rank, (hit, mut cand)) in pairs.into_iter().enumerate() {
+            cand.rank = rank;
+            hits.push(hit);
+            candidates.push(cand);
+        }
 
-        Ok(rows)
+        Ok((hits, candidates))
     }
 
     pub fn get_event(&self, event_id: i64) -> Result<Option<EventRow>> {
@@ -332,8 +397,8 @@ impl Storage {
                         external_id: r.get(3)?,
                         seq: r.get(4)?,
                         timestamp: r.get(5)?,
-                        role: r.get(6)?,
-                        event_type: r.get(7)?,
+                        role: parse_db_enum(6, r.get(6)?)?,
+                        event_type: parse_db_enum(7, r.get(7)?)?,
                         tool_name: r.get(8)?,
                         content: r.get(9)?,
                         content_size: r.get(10)?,
@@ -356,6 +421,8 @@ impl Storage {
         after: usize,
         max_chars: usize,
     ) -> Result<SessionContextResult> {
+        let before = before.min(MAX_CONTEXT_WINDOW);
+        let after = after.min(MAX_CONTEXT_WINDOW);
         let anchor = self
             .get_event(event_id)?
             .ok_or_else(|| anyhow!("event_id {} not found", event_id))?;
@@ -418,7 +485,11 @@ impl Storage {
         raw_events.push(anchor_event);
         raw_events.extend(after_events);
 
-        let budget = if max_chars == 0 { 8000 } else { max_chars };
+        let budget = if max_chars == 0 {
+            8000
+        } else {
+            max_chars.clamp(MIN_CONTEXT_CHARS, MAX_CONTEXT_CHARS)
+        };
         let non_anchor_count = raw_events.len().saturating_sub(1);
         let anchor_len = raw_events
             .iter()
@@ -507,26 +578,6 @@ impl Storage {
         source_loader: F,
     ) -> Result<EventDetailResult>
     where
-        F: FnOnce(&str, i64) -> Option<String>,
-    {
-        self.get_event_detail_with_offset(
-            event_id,
-            offset,
-            limit,
-            load_full_from_source,
-            |file, _byte_offset, line| line.and_then(|ln| source_loader(file, ln)),
-        )
-    }
-
-    pub fn get_event_detail_with_offset<F>(
-        &self,
-        event_id: i64,
-        offset: usize,
-        limit: usize,
-        load_full_from_source: bool,
-        source_loader: F,
-    ) -> Result<EventDetailResult>
-    where
         F: FnOnce(&str, Option<i64>, Option<i64>) -> Option<String>,
     {
         let row = self
@@ -578,22 +629,6 @@ impl Storage {
             source_file: row.source_file,
             source_line: row.source_line,
             metadata_json: row.metadata_json,
-        })
-    }
-
-    pub fn list_recent_sessions(
-        &self,
-        project: Option<&str>,
-        source_agent: Option<&str>,
-        include_subagents: bool,
-        limit: usize,
-    ) -> Result<Vec<SessionSummary>> {
-        self.list_sessions(&ListSessionsQuery {
-            project: project.map(ToString::to_string),
-            source_agent: source_agent.map(ToString::to_string),
-            include_subagents,
-            limit,
-            ..Default::default()
         })
     }
 
@@ -653,7 +688,7 @@ impl Storage {
 
         sql.push_str(" GROUP BY s.session_id ORDER BY s.updated_at DESC LIMIT ? OFFSET ?");
         bind_values.push(Value::Integer(cap as i64));
-        bind_values.push(Value::Integer(q.offset as i64));
+        bind_values.push(Value::Integer(i64::try_from(q.offset).unwrap_or(i64::MAX)));
 
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt
@@ -741,8 +776,8 @@ fn map_context_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEvent> {
         id: r.get(0)?,
         seq: r.get(1)?,
         timestamp: r.get(2)?,
-        role: r.get(3)?,
-        event_type: r.get(4)?,
+        role: parse_db_enum(3, r.get(3)?)?,
+        event_type: parse_db_enum(4, r.get(4)?)?,
         tool_name: r.get(5)?,
         content: r.get(6)?,
         is_anchor: false,
@@ -869,40 +904,6 @@ fn push_positive_token(parsed: &mut ParsedQuery, tok: String) {
         parsed.all_positive.push(tok.clone());
         parsed.positive_short.push(tok);
     }
-}
-
-pub fn tokenize_query(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in input.chars() {
-        if ch == '\0' {
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                if !in_quotes && !current.trim().is_empty() {
-                    tokens.push(current.trim().to_string());
-                    current.clear();
-                }
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if !current.trim().is_empty() {
-                    tokens.push(current.trim().to_string());
-                    current.clear();
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-
-    if !current.trim().is_empty() {
-        tokens.push(current.trim().to_string());
-    }
-
-    tokens
 }
 
 fn escape_like(s: &str) -> String {
@@ -1071,12 +1072,6 @@ mod tests {
     }
 
     #[test]
-    fn tokenize_query_handles_quotes_and_whitespace() {
-        let toks = tokenize_query("  \"SQLite WAL\"   락  \"\"  에러 ");
-        assert_eq!(toks, vec!["SQLite WAL", "락", "에러"]);
-    }
-
-    #[test]
     fn fts5_special_syntax_and_wildcards_never_error() {
         let mut storage = Storage::open_in_memory().unwrap();
         let session = SessionRecord {
@@ -1173,13 +1168,13 @@ mod tests {
         storage.write_batch(Some(&session), &events, None).unwrap();
 
         let p1 = storage
-            .get_event_detail(1, 0, 100, false, |_, _| None)
+            .get_event_detail(1, 0, 100, false, |_, _, _| None)
             .unwrap();
         let p2 = storage
-            .get_event_detail(1, 100, 100, false, |_, _| None)
+            .get_event_detail(1, 100, 100, false, |_, _, _| None)
             .unwrap();
         let p3 = storage
-            .get_event_detail(1, 200, 100, false, |_, _| None)
+            .get_event_detail(1, 200, 100, false, |_, _, _| None)
             .unwrap();
 
         assert!(p1.has_more);
@@ -1278,7 +1273,6 @@ mod tests {
             .collect();
         storage.write_batch(Some(&session), &events, None).unwrap();
 
-        // 7 before events + anchor(8) + 2 after events under a tight 800-char budget
         let ctx = storage.get_session_context(8, 7, 2, 800).unwrap();
         assert!(ctx.truncated_by_budget);
         let anchor = ctx
@@ -1294,7 +1288,6 @@ mod tests {
             total_chars
         );
 
-        // before=0, after=0 returns only the anchor
         let solo = storage.get_session_context(8, 0, 0, 500).unwrap();
         assert_eq!(solo.events.len(), 1);
         assert_eq!(solo.events[0].id, 8);

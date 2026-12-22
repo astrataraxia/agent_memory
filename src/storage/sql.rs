@@ -1,10 +1,10 @@
 use crate::domain::{SqlQueryOptions, SqlQueryResult};
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
+use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::Value;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const MAX_SQL_QUERY_CHARS: usize = 8_192;
@@ -13,6 +13,7 @@ pub const MIN_SQL_TIMEOUT_MS: u64 = 50;
 pub const MAX_SQL_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_MAX_CELL_CHARS: usize = 2_000;
 pub const MAX_CELL_CHARS: usize = 32_000;
+const MAX_SQL_VALUE_BYTES: i32 = 4 * 1024 * 1024;
 
 const FORBIDDEN_KEYWORDS: &[&str] = &["ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX"];
 
@@ -58,7 +59,7 @@ pub fn validate_readonly_sql(sql: &str) -> Result<String> {
     }
 
     for tok in &tokens {
-        if FORBIDDEN_KEYWORDS.contains(&tok.as_str()) {
+        if FORBIDDEN_KEYWORDS.contains(&tok.as_str()) || tok.starts_with("PRAGMA_") {
             return Err(anyhow!("forbidden SQL keyword '{}'", tok));
         }
     }
@@ -80,7 +81,6 @@ fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
             continue;
         }
 
-        // Line comment: -- ... \n
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -89,7 +89,6 @@ fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
             continue;
         }
 
-        // Block comment: /* ... */
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             let mut closed = false;
@@ -119,7 +118,6 @@ fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
             continue;
         }
 
-        // Single-quoted string literal or double-quoted / backtick-quoted identifier
         if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
@@ -137,7 +135,6 @@ fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
             continue;
         }
 
-        // Bracket-quoted identifier: [col name]
         if b == b'[' {
             i += 1;
             while i < bytes.len() && bytes[i] != b']' {
@@ -149,7 +146,6 @@ fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
             continue;
         }
 
-        // Bare word token (keyword/identifier)
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
@@ -186,7 +182,7 @@ impl Storage {
             opts.max_cell_chars.min(MAX_CELL_CHARS)
         };
 
-        if self.db_path() == Path::new(":memory:") {
+        if self.is_in_memory() {
             let guard = InMemoryReadOnlyGuard::enter(self.conn())?;
             execute_readonly_query(
                 guard.conn,
@@ -200,6 +196,7 @@ impl Storage {
                 self.db_path(),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
+            conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES);
             conn.execute_batch(
                 "
                 PRAGMA query_only = ON;
@@ -215,18 +212,24 @@ impl Storage {
 
 struct InMemoryReadOnlyGuard<'a> {
     conn: &'a Connection,
+    prev_length_limit: i32,
 }
 
 impl<'a> InMemoryReadOnlyGuard<'a> {
     fn enter(conn: &'a Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA query_only = ON;")?;
-        Ok(Self { conn })
+        let prev_length_limit = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES);
+        Ok(Self {
+            conn,
+            prev_length_limit,
+        })
     }
 }
 
 impl Drop for InMemoryReadOnlyGuard<'_> {
     fn drop(&mut self) {
-        self.conn.progress_handler(0, None::<fn() -> bool>);
+        self.conn
+            .set_limit(Limit::SQLITE_LIMIT_LENGTH, self.prev_length_limit);
         let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
     }
 }
@@ -322,7 +325,7 @@ fn value_ref_to_json(val: ValueRef<'_>, max_cell_chars: usize) -> Value {
             .unwrap_or(Value::Null),
         ValueRef::Text(bytes) => {
             let s = String::from_utf8_lossy(bytes);
-            if s.chars().count() <= max_cell_chars {
+            if s.chars().nth(max_cell_chars).is_none() {
                 Value::String(s.into_owned())
             } else {
                 let clipped: String = s.chars().take(max_cell_chars).collect();
@@ -414,6 +417,8 @@ mod tests {
             "CREATE TABLE t(a INT)",
             "REPLACE INTO sessions VALUES ('a')",
             "PRAGMA user_version = 99",
+            "SELECT * FROM pragma_database_list",
+            "SELECT * FROM pragma_table_info('events')",
             "ATTACH DATABASE ':memory:' AS other",
             "DETACH DATABASE other",
             "VACUUM",
@@ -484,7 +489,6 @@ mod tests {
         let cell = clipped.rows[0][0].as_str().unwrap();
         assert!(cell.ends_with("… [truncated]"));
 
-        // Verify runaway recursive CTE is interrupted by timeout
         let timed_out = storage.query_sql(
             "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT COUNT(*) FROM cnt",
             &SqlQueryOptions {
@@ -515,10 +519,48 @@ mod tests {
         assert_eq!(res.row_count, 1);
         assert_eq!(res.rows[0][0], Value::from(5));
 
-        // Write attempts must fail cleanly even if SQLite receives them
+        let printf_res = storage.query_sql(
+            "SELECT printf('%50000000c', 'a')",
+            &SqlQueryOptions {
+                timeout_ms: 50,
+                ..Default::default()
+            },
+        );
+        match printf_res {
+            Ok(out) => {
+                assert_eq!(out.rows, vec![vec![Value::Null]]);
+                assert!(out.elapsed_ms < 50, "elapsed_ms={}", out.elapsed_ms);
+            }
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("too big"),
+                    "unexpected error: {}",
+                    err
+                );
+            }
+        }
+
         assert!(storage
             .query_sql("DELETE FROM events", &SqlQueryOptions::default())
             .is_err());
         assert_eq!(storage.stats().unwrap().event_count, 5);
+    }
+
+    #[test]
+    fn query_sql_in_memory_enforces_and_restores_length_limit() {
+        let storage = Storage::open_in_memory().unwrap();
+        let before = storage.conn().limit(Limit::SQLITE_LIMIT_LENGTH);
+        let err = storage
+            .query_sql(
+                "SELECT length(zeroblob(50000000))",
+                &SqlQueryOptions {
+                    timeout_ms: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too big"), "unexpected error: {}", err);
+        assert_eq!(storage.conn().limit(Limit::SQLITE_LIMIT_LENGTH), before);
     }
 }

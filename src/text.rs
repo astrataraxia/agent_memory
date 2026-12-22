@@ -1,9 +1,3 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubagentMeta {
-    pub parent_session_id: String,
-    pub brief: String,
-}
-
 /// Normalizes CRLF (`\r\n`) and standalone CR (`\r`) into `\n`, and strips NUL (`\0`).
 /// All other characters (Korean, `<`, `>`, `\`, etc.) are preserved verbatim.
 pub fn normalize_newlines(text: &str) -> String {
@@ -52,12 +46,9 @@ pub fn sanitize_single_line(text: &str) -> String {
     out
 }
 
-/// Normalizes a file or directory path in an OS-independent way (pure string logic):
-/// - trims whitespace and surrounding quotes
-/// - converts `\` to `/`
-/// - preserves leading `//` (UNC) while collapsing repeated `//` elsewhere
-/// - uppercases Windows drive letter (`c:/...` -> `C:/...`)
-/// - strips trailing `/` unless exact `"/"` or `"X:/"`
+/// Normalizes a file or directory path in an OS-independent way:
+/// trims whitespace/quotes, converts `\` to `/`, preserves leading `//` (UNC),
+/// uppercases Windows drive letters, and strips trailing `/` unless root.
 pub fn normalize_cross_os_path(raw: &str) -> String {
     let mut current = raw.replace('\\', "/");
     loop {
@@ -142,8 +133,7 @@ pub fn normalize_cross_os_path(raw: &str) -> String {
 }
 
 /// Extracts a normalized project directory path from a file or directory argument,
-/// independent of whether the host OS is Linux or Windows.
-/// Skips internal Antigravity brain/config directories.
+/// skipping internal Antigravity brain/config directories.
 pub fn extract_project_dir_cross_os(raw: &str, is_file_path: bool) -> Option<String> {
     let norm = normalize_cross_os_path(raw);
     if norm.is_empty() {
@@ -177,58 +167,8 @@ pub fn extract_project_dir_cross_os(raw: &str, is_file_path: bool) -> Option<Str
     }
 }
 
-/// Extracts the inner text of an outer envelope tag (e.g. `<USER_REQUEST>...</USER_REQUEST>`)
-/// only when the trimmed text begins with `open_tag`, and matches the LAST `close_tag` (`rfind`)
-/// so literal occurrences of `close_tag`, XML/HTML tags, or `<` / `>` inside the body are preserved intact.
-pub fn extract_outer_envelope(raw: &str, open_tag: &str, close_tag: &str) -> Option<String> {
-    let normalized = normalize_newlines(raw);
-    let trimmed = normalized.trim();
-    let after_open = trimmed.strip_prefix(open_tag)?;
-    let close_idx = after_open.rfind(close_tag)?;
-    Some(after_open[..close_idx].trim().to_string())
-}
-
-/// Parses an Antigravity subagent startup `SYSTEM_MESSAGE` to extract `parent_session_id` and brief.
-/// Distinguishes subagent dispatches (`sender=<session_uuid>`) from background task notifications
-/// (`sender=<session_uuid>/task-52` or `sender=system`).
-pub fn parse_subagent_system_message(raw: &str) -> Option<SubagentMeta> {
-    let normalized = normalize_newlines(raw);
-    let open = "<SYSTEM_MESSAGE>";
-    let close = "</SYSTEM_MESSAGE>";
-    let start = normalized.find(open)?;
-    let after_open = &normalized[start + open.len()..];
-    let end = after_open.rfind(close)?;
-    let inner = after_open[..end].trim();
-
-    let msg_line = inner
-        .lines()
-        .find(|l| l.trim_start().starts_with("[Message]"))
-        .unwrap_or(inner);
-
-    let sender_idx = msg_line.find("sender=")?;
-    let after_sender = &msg_line[sender_idx + "sender=".len()..];
-    let sender = after_sender.split_whitespace().next().unwrap_or("").trim();
-
-    if sender.is_empty() || sender.eq_ignore_ascii_case("system") || sender.contains('/') {
-        return None;
-    }
-
-    let brief = if let Some(content_rel) = after_sender.find("content=") {
-        after_sender[content_rel + "content=".len()..]
-            .trim()
-            .to_string()
-    } else {
-        inner.to_string()
-    };
-
-    if brief.is_empty() {
-        return None;
-    }
-
-    Some(SubagentMeta {
-        parent_session_id: sender.to_string(),
-        brief,
-    })
+pub fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
 }
 
 #[cfg(test)]
@@ -294,26 +234,8 @@ mod tests {
     }
 
     #[test]
-    fn outer_envelope_preserves_inner_literal_closing_tag_and_angles() {
-        let raw = "<USER_REQUEST>\n본문에 </USER_REQUEST> 와 a < b && c > d 및 C:\\dir\\file 포함\r\n</USER_REQUEST>";
-        let inner = extract_outer_envelope(raw, "<USER_REQUEST>", "</USER_REQUEST>").unwrap();
-        assert_eq!(
-            inner,
-            "본문에 </USER_REQUEST> 와 a < b && c > d 및 C:\\dir\\file 포함"
-        );
-    }
-
-    #[test]
-    fn parses_subagent_system_message_and_ignores_task_notifications() {
-        let subagent = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:58:05Z sender=3f76f02a-6b39-49ed-aaf2-dac962aa7507 priority=MESSAGE_PRIORITY_HIGH content=Read ALL lines of `C:\\repo\\file.md`\n</SYSTEM_MESSAGE>";
-        let meta = parse_subagent_system_message(subagent).unwrap();
-        assert_eq!(
-            meta.parent_session_id,
-            "3f76f02a-6b39-49ed-aaf2-dac962aa7507"
-        );
-        assert!(meta.brief.starts_with("Read ALL lines of"));
-
-        let task_notif = "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T06:08:05Z sender=9e4b4597-dacf-4f2a-bdd4-64cff4ac6b1c/task-52 priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>";
-        assert!(parse_subagent_system_message(task_notif).is_none());
+    fn short_id_truncates_utf8_safely() {
+        assert_eq!(short_id("1234567890abcdef"), "12345678");
+        assert_eq!(short_id("abc"), "abc");
     }
 }

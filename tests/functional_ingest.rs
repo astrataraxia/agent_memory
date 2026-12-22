@@ -1,6 +1,6 @@
 mod common;
 
-use agent_memory::domain::{SearchQuery, SessionKind};
+use agent_memory::domain::{EventType, ListSessionsQuery, SearchQuery, SessionKind};
 use agent_memory::ingest;
 use agent_memory::ingest::antigravity::read_raw_content_at_line;
 use common::{assistant_line, subagent_line, tool_result_line, user_line, FixtureEnv};
@@ -221,28 +221,26 @@ fn oversized_16kb_truncation_redaction_and_deleted_source_fallback() {
 
     let ev_id = hits[0].event_id;
     let db_only = storage
-        .get_event_detail(ev_id, 0, 64_000, false, |_, _| None)
+        .get_event_detail(ev_id, 0, 64_000, false, |_, _, _| None)
         .unwrap();
     assert!(!db_only.loaded_from_source);
     assert!(db_only.content.contains("[REDACTED_API_KEY]"));
     assert!(!db_only.content.contains("sk-proj-secret"));
     assert!(!db_only.content.contains(mid_marker));
 
-    // Full read from original transcript file retrieves middle needle (still redacted)
     let from_disk = storage
-        .get_event_detail(ev_id, 0, 64_000, true, |file, line| {
-            read_raw_content_at_line(file, line, true)
+        .get_event_detail(ev_id, 0, 64_000, true, |file, _off, line| {
+            line.and_then(|ln| read_raw_content_at_line(file, ln, true))
         })
         .unwrap();
     assert!(from_disk.loaded_from_source);
     assert!(from_disk.content.contains(mid_marker));
     assert!(!from_disk.content.contains("sk-proj-secret"));
 
-    // Delete original file on disk -> full=true gracefully falls back to DB Head+Tail
     fs::remove_file(&transcript_path).unwrap();
     let fallback = storage
-        .get_event_detail(ev_id, 0, 64_000, true, |file, line| {
-            read_raw_content_at_line(file, line, true)
+        .get_event_detail(ev_id, 0, 64_000, true, |file, _off, line| {
+            line.and_then(|ln| read_raw_content_at_line(file, ln, true))
         })
         .unwrap();
     assert!(!fallback.loaded_from_source);
@@ -293,8 +291,6 @@ fn session_exclusion_via_config_and_db_plus_unexclude() {
 
 #[test]
 fn preserves_ui_tools_ok_results_and_indexes_thinking_in_fts() {
-    use agent_memory::domain::EventType;
-
     let env = FixtureEnv::new();
     let sid = "sess-lossless-01";
     env.write_session_lines(
@@ -329,7 +325,7 @@ fn preserves_ui_tools_ok_results_and_indexes_thinking_in_fts() {
         })
         .unwrap();
     assert_eq!(thinking_hits.len(), 1);
-    assert_eq!(thinking_hits[0].event_type, "thinking");
+    assert_eq!(thinking_hits[0].event_type, EventType::Thinking);
 
     let focus_hits = storage
         .search(&SearchQuery {
@@ -405,12 +401,24 @@ fn subagent_session_linked_to_parent_and_hidden_from_default_sessions() {
     let rep = env.sync_all(&mut storage);
     assert_eq!(rep.events_inserted, 4);
 
-    let default_sessions = storage.list_recent_sessions(None, None, false, 10).unwrap();
+    let default_sessions = storage
+        .list_sessions(&ListSessionsQuery {
+            include_subagents: false,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(default_sessions.len(), 1);
     assert_eq!(default_sessions[0].session_id, parent_id);
     assert_eq!(default_sessions[0].session_kind, SessionKind::User);
 
-    let all_sessions = storage.list_recent_sessions(None, None, true, 10).unwrap();
+    let all_sessions = storage
+        .list_sessions(&ListSessionsQuery {
+            include_subagents: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(all_sessions.len(), 2);
     let sub_sess = all_sessions
         .iter()
@@ -464,7 +472,10 @@ fn self_memory_mcp_calls_and_results_are_not_indexed() {
                 vec![
                     json!({"name": "search_memory", "args": {"query": "SELF_LOOP_DROP_DIRECT"}}),
                     json!({"name": "mcp__agent-memory__get_event_detail", "args": {"event_id": 1, "note": "SELF_LOOP_DROP_PREFIX"}}),
+                    json!({"name": "agent_memory_search_memory", "args": {"query": "SELF_LOOP_DROP_UNDERSCORE"}}),
                     json!({"name": "call_mcp_tool", "args": {"ServerName": "agent-memory", "ToolName": "get_session_context", "Arguments": {"event_id": 1, "marker": "SELF_LOOP_DROP_WRAPPER"}}}),
+                    json!({"name": "call_mcp_tool", "args": {"ServerName": "postgres", "ToolName": "query_sql", "Arguments": {"sql": "SELECT 'SELF_LOOP_KEEP_PG_WRAPPER'"}}}),
+                    json!({"name": "mcp__postgres__query_sql", "args": {"sql": "SELECT 'SELF_LOOP_KEEP_PG_DIRECT'"}}),
                     json!({"name": "run_command", "args": {"CommandLine": "echo SELF_LOOP_KEEP_CMD", "Cwd": "/repo/app"}}),
                 ],
             ),
@@ -478,20 +489,27 @@ fn self_memory_mcp_calls_and_results_are_not_indexed() {
                 "2026-12-07T12:00:04Z",
                 r#"{"hits":[{"event_id":1,"snippet":"SELF_LOOP_DROP_LEGACY_JSON"}],"count":1,"sync":{"budget_reached":false}}"#,
             ),
-            tool_result_line(4, "2026-12-07T12:00:05Z", "normal tool output SELF_LOOP_KEEP_RESULT"),
+            tool_result_line(
+                4,
+                "2026-12-07T12:00:04Z",
+                r#"{"hits":[{"event_id":1,"snippet":"SELF_LOOP_DROP_SYNC_IN_PROGRESS"}],"count":1,"sync":{"sync_in_progress":true,"note":"syncing"}}"#,
+            ),
+            tool_result_line(5, "2026-12-07T12:00:05Z", "normal tool output SELF_LOOP_KEEP_RESULT"),
         ],
     );
 
     let mut storage = env.open_storage();
     let report = env.sync_all(&mut storage);
-    assert_eq!(report.events_inserted, 4); // user, assistant msg, run_command, normal tool result
+    assert_eq!(report.events_inserted, 6);
 
     for dropped in [
         "SELF_LOOP_DROP_DIRECT",
         "SELF_LOOP_DROP_PREFIX",
+        "SELF_LOOP_DROP_UNDERSCORE",
         "SELF_LOOP_DROP_WRAPPER",
         "SELF_LOOP_DROP_FRAMED_RESULT",
         "SELF_LOOP_DROP_LEGACY_JSON",
+        "SELF_LOOP_DROP_SYNC_IN_PROGRESS",
     ] {
         let hits = storage
             .search(&SearchQuery {
@@ -510,6 +528,8 @@ fn self_memory_mcp_calls_and_results_are_not_indexed() {
     for kept in [
         "SELF_LOOP_KEEP_USER",
         "SELF_LOOP_KEEP_ASST",
+        "SELF_LOOP_KEEP_PG_WRAPPER",
+        "SELF_LOOP_KEEP_PG_DIRECT",
         "SELF_LOOP_KEEP_CMD",
         "SELF_LOOP_KEEP_RESULT",
     ] {
@@ -580,7 +600,7 @@ fn batch_commit_boundary_501_events_and_exact_16kb_truncation_edge() {
     let edge_hits = storage
         .search(&SearchQuery {
             query: "".into(),
-            session_id: Some("sess-16k-edge".into()),
+            session_ids: Some(vec!["sess-16k-edge".into()]),
             limit: 10,
             ..Default::default()
         })
@@ -795,7 +815,7 @@ fn source_byte_offset_enables_o1_seek_and_falls_back_cleanly() {
 
     // 3. Storage::get_event_detail_with_offset loads full content from source
     let detail = storage
-        .get_event_detail_with_offset(ev.id, 0, 64_000, true, |f, off, ln| {
+        .get_event_detail(ev.id, 0, 64_000, true, |f, off, ln| {
             read_raw_content_at_offset_or_line(f, off, ln, true)
         })
         .unwrap();
@@ -891,4 +911,30 @@ fn partial_midfile_cursor_with_settled_mtime_is_not_skipped() {
         .unwrap()
         .unwrap();
     assert_eq!(updated_cursor.byte_offset, file_size);
+}
+
+#[test]
+fn subagent_session_title_is_redacted_before_storage() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-sub-sec",
+        &[subagent_line(
+            0,
+            "2026-12-10T00:00:02Z",
+            "sess-parent",
+            "Use key sk-proj-abcdefghijklmnopqrstuvwxyz123456 to debug",
+        )],
+    );
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+    let sessions = storage
+        .list_sessions(&ListSessionsQuery {
+            include_subagents: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    let title = sessions[0].title.as_deref().unwrap();
+    assert!(!title.contains("sk-proj-abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(title.contains("[REDACTED_API_KEY]"));
 }

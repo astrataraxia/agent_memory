@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Error};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +16,12 @@ impl SessionKind {
             SessionKind::User => "user",
             SessionKind::Subagent => "subagent",
         }
+    }
+}
+
+impl fmt::Display for SessionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -53,6 +60,12 @@ impl Role {
     }
 }
 
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl FromStr for Role {
     type Err = Error;
 
@@ -87,6 +100,12 @@ impl EventType {
             EventType::ToolCall => "tool_call",
             EventType::ToolResult => "tool_result",
         }
+    }
+}
+
+impl fmt::Display for EventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -156,8 +175,8 @@ pub struct EventRow {
     pub external_id: String,
     pub seq: i64,
     pub timestamp: String,
-    pub role: String,
-    pub event_type: String,
+    pub role: Role,
+    pub event_type: EventType,
     pub tool_name: Option<String>,
     pub content: String,
     pub content_size: i64,
@@ -176,13 +195,27 @@ pub enum SortOrder {
     Recent,
 }
 
+impl FromStr for SortOrder {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "relevance" => Ok(SortOrder::Relevance),
+            "recent" => Ok(SortOrder::Recent),
+            other => Err(anyhow!(
+                "invalid sort '{}'; expected 'relevance' or 'recent'",
+                other
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
     pub query: String,
     pub source_agent: Option<String>,
     pub project: Option<String>,
     pub boost_project: Option<String>,
-    pub session_id: Option<String>,
     pub session_ids: Option<Vec<String>>,
     pub role: Option<Role>,
     pub event_type: Option<EventType>,
@@ -202,7 +235,6 @@ impl Default for SearchQuery {
             source_agent: None,
             project: None,
             boost_project: None,
-            session_id: None,
             session_ids: None,
             role: None,
             event_type: None,
@@ -265,25 +297,21 @@ pub struct SearchHit {
     pub session_title: Option<String>,
     pub project_path: Option<String>,
     pub timestamp: String,
-    pub role: String,
-    pub event_type: String,
+    pub role: Role,
+    pub event_type: EventType,
     pub tool_name: Option<String>,
     pub snippet: String,
     pub content_size: i64,
     pub truncated: bool,
     pub score: f64,
-    #[serde(skip)]
-    pub raw_bm25: Option<f64>,
-    #[serde(skip)]
-    pub age_days: Option<f64>,
-    #[serde(skip)]
-    pub project_matched: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub relaxed_or: bool,
+    #[serde(skip)]
+    pub candidates: Vec<UsageCandidateFeature>,
 }
 
 pub fn estimate_tokens(content_size_bytes: i64) -> i64 {
@@ -299,6 +327,7 @@ mod tests {
         assert!("invalid".parse::<SessionKind>().is_err());
         assert!("invalid".parse::<Role>().is_err());
         assert!("invalid".parse::<EventType>().is_err());
+        assert!("invalid".parse::<SortOrder>().is_err());
 
         assert_eq!(estimate_tokens(-100), 1);
         assert_eq!(estimate_tokens(0), 1);
@@ -334,8 +363,8 @@ pub struct ContextEvent {
     pub id: i64,
     pub seq: i64,
     pub timestamp: String,
-    pub role: String,
-    pub event_type: String,
+    pub role: Role,
+    pub event_type: EventType,
     pub tool_name: Option<String>,
     pub content: String,
     pub is_anchor: bool,
@@ -349,8 +378,8 @@ pub struct EventDetailResult {
     pub source_agent: String,
     pub seq: i64,
     pub timestamp: String,
-    pub role: String,
-    pub event_type: String,
+    pub role: Role,
+    pub event_type: EventType,
     pub tool_name: Option<String>,
     pub content: String,
     pub total_chars: usize,
@@ -399,8 +428,8 @@ pub struct UsageCandidateFeature {
     pub rank: usize,
     pub score: f64,
     pub bm25: Option<f64>,
-    pub role: String,
-    pub event_type: String,
+    pub role: Role,
+    pub event_type: EventType,
     pub age_days: Option<f64>,
     pub project_match: bool,
 }
