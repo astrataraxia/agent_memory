@@ -1,8 +1,8 @@
 [package]
 name = "agent-memory"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "Local-first, lossless raw event log agent memory powered by SQLite FTS5"
+description = "Local-first, lossless raw event log agent memory powered by SQLite FTS5 and read-only SQL"
 license = "Apache-2.0"
 repository = "https://github.com/astrataraxia/agent_memory"
 readme = "README.md"
@@ -14,20 +14,14 @@ rust-version = "1.89"
 name = "agent-memory"
 path = "src/main.rs"
 
-[features]
-default = []
-decision = ["dep:ort", "dep:tokenizers"]
-
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
-ort = { version = "2.0.0-rc.10", optional = true }
 regex = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"], optional = true }
 toml = "0.8"
 
 [dev-dependencies]

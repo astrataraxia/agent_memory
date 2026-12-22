@@ -1,6 +1,6 @@
 use crate::domain::{
-    ContextEvent, EventDetailResult, EventRow, SearchHit, SearchQuery, SearchResult,
-    SessionContextResult, SessionKind, SessionSummary, SortOrder,
+    ContextEvent, EventDetailResult, EventRow, ListSessionsQuery, SearchHit, SearchQuery,
+    SearchResult, SessionContextResult, SessionKind, SessionSummary, SortOrder,
 };
 use crate::ingest::normalize::{normalize_cross_os_path, sanitize_single_line};
 use crate::storage::Storage;
@@ -109,17 +109,12 @@ impl Storage {
             }
 
             sql.push_str(
-                " * CASE WHEN ec.kind IN ('decision', 'preference', 'resolution') THEN 1.25 WHEN ec.kind = 'noise' THEN 0.65 ELSE 1.0 END",
-            );
-
-            sql.push_str(
                 ") AS score,
                  ABS(fts_matches.raw_bm25) AS raw_bm25,
                  MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
                  FROM fts_matches
                  JOIN events e ON e.id = fts_matches.rowid
                  JOIN sessions s ON s.session_id = e.session_id
-                 LEFT JOIN event_curation ec ON ec.event_id = e.id
                  WHERE 1=1",
             );
         } else {
@@ -135,7 +130,6 @@ impl Storage {
                         MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
-                 LEFT JOIN event_curation ec ON ec.event_id = e.id
                  WHERE 1=1",
             );
         }
@@ -184,6 +178,26 @@ impl Storage {
             bind_values.push(Value::Text(session_id.to_string()));
         }
 
+        let filtered_session_ids: Vec<&str> = q
+            .session_ids
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !filtered_session_ids.is_empty() {
+            sql.push_str(" AND e.session_id IN (");
+            for (idx, sid) in filtered_session_ids.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+                bind_values.push(Value::Text((*sid).to_string()));
+            }
+            sql.push(')');
+        }
+
         if let Some(role) = q.role {
             sql.push_str(" AND e.role = ?");
             bind_values.push(Value::Text(role.as_str().to_string()));
@@ -204,15 +218,6 @@ impl Storage {
             bind_values.push(Value::Text(inclusive_date_upper_bound(date_to)));
         }
 
-        if q.curated_only {
-            sql.push_str(" AND ec.kind IN ('decision', 'preference', 'resolution')");
-        }
-
-        if let Some(kind) = q.curation_kind {
-            sql.push_str(" AND ec.kind = ?");
-            bind_values.push(Value::Text(kind.as_str().to_string()));
-        }
-
         match (use_fts, q.sort) {
             (true, SortOrder::Relevance) => {
                 sql.push_str(" ORDER BY score DESC, e.timestamp DESC, e.id DESC");
@@ -222,19 +227,23 @@ impl Storage {
             }
         }
 
-        let per_session_cap = if q.session_id.as_deref().is_some_and(|s| !s.is_empty()) {
+        let single_session_scope = q.session_id.as_deref().is_some_and(|s| !s.is_empty())
+            || filtered_session_ids.len() == 1;
+        let per_session_cap = if single_session_scope {
             None
         } else {
             q.max_per_session.filter(|&n| n > 0)
         };
-        let fetch_limit = if per_session_cap.is_some() {
-            (limit * 6).clamp(60, 250)
+        let target_total = limit.saturating_add(q.offset);
+        if let Some(_cap) = per_session_cap {
+            let fetch_limit = target_total.saturating_mul(6).clamp(60, 500);
+            sql.push_str(" LIMIT ?");
+            bind_values.push(Value::Integer(fetch_limit as i64));
         } else {
-            limit
-        };
-
-        sql.push_str(" LIMIT ?");
-        bind_values.push(Value::Integer(fetch_limit as i64));
+            sql.push_str(" LIMIT ? OFFSET ?");
+            bind_values.push(Value::Integer(limit as i64));
+            bind_values.push(Value::Integer(q.offset as i64));
+        }
 
         let target_project = q
             .project
@@ -285,18 +294,18 @@ impl Storage {
 
         let rows = if let Some(cap) = per_session_cap {
             let mut per_session: HashMap<String, usize> = HashMap::new();
-            let mut filtered = Vec::with_capacity(limit);
+            let mut filtered = Vec::with_capacity(target_total.min(raw_rows.len()));
             for hit in raw_rows {
                 let count = per_session.entry(hit.session_id.clone()).or_insert(0);
                 if *count < cap {
                     *count += 1;
                     filtered.push(hit);
-                    if filtered.len() >= limit {
+                    if filtered.len() >= target_total {
                         break;
                     }
                 }
             }
-            filtered
+            filtered.into_iter().skip(q.offset).take(limit).collect()
         } else {
             raw_rows
         };
@@ -579,7 +588,17 @@ impl Storage {
         include_subagents: bool,
         limit: usize,
     ) -> Result<Vec<SessionSummary>> {
-        let cap = if limit == 0 { 10 } else { limit.min(100) };
+        self.list_sessions(&ListSessionsQuery {
+            project: project.map(ToString::to_string),
+            source_agent: source_agent.map(ToString::to_string),
+            include_subagents,
+            limit,
+            ..Default::default()
+        })
+    }
+
+    pub fn list_sessions(&self, q: &ListSessionsQuery) -> Result<Vec<SessionSummary>> {
+        let cap = if q.limit == 0 { 10 } else { q.limit.min(100) };
         let mut sql = String::from(
             "SELECT s.session_id, s.source_agent, s.session_kind, s.parent_session_id,
                     s.project_path, s.title,
@@ -590,23 +609,51 @@ impl Storage {
         );
         let mut bind_values: Vec<Value> = Vec::new();
 
-        if let Some(agent) = source_agent.filter(|s| !s.is_empty()) {
+        if let Some(agent) = q.source_agent.as_deref().filter(|s| !s.is_empty()) {
             sql.push_str(" AND s.source_agent = ?");
             bind_values.push(Value::Text(agent.to_string()));
         }
-        if let Some(proj) = project.filter(|s| !s.is_empty()) {
+        if let Some(proj) = q.project.as_deref().filter(|s| !s.is_empty()) {
             let norm_proj = normalize_cross_os_path(proj);
             if !norm_proj.is_empty() {
                 sql.push_str(" AND LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\'");
                 bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_proj))));
             }
         }
-        if !include_subagents {
+        let filtered_session_ids: Vec<&str> = q
+            .session_ids
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !filtered_session_ids.is_empty() {
+            sql.push_str(" AND s.session_id IN (");
+            for (idx, sid) in filtered_session_ids.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+                bind_values.push(Value::Text((*sid).to_string()));
+            }
+            sql.push(')');
+        }
+        if let Some(date_from) = q.date_from.as_deref().filter(|s| !s.is_empty()) {
+            sql.push_str(" AND s.updated_at >= ?");
+            bind_values.push(Value::Text(date_from.to_string()));
+        }
+        if let Some(date_to) = q.date_to.as_deref().filter(|s| !s.is_empty()) {
+            sql.push_str(" AND s.updated_at <= ?");
+            bind_values.push(Value::Text(inclusive_date_upper_bound(date_to)));
+        }
+        if !q.include_subagents {
             sql.push_str(" AND s.session_kind = 'user'");
         }
 
-        sql.push_str(" GROUP BY s.session_id ORDER BY s.updated_at DESC LIMIT ?");
+        sql.push_str(" GROUP BY s.session_id ORDER BY s.updated_at DESC LIMIT ? OFFSET ?");
         bind_values.push(Value::Integer(cap as i64));
+        bind_values.push(Value::Integer(q.offset as i64));
 
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt

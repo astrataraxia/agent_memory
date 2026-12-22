@@ -14,12 +14,12 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const UI_ONLY_TOOLS: &[&str] = &["update_focus", "update_steps"];
 const SELF_MEMORY_TOOLS: &[&str] = &[
     "search_memory",
     "get_session_context",
     "get_event_detail",
     "list_recent_sessions",
+    "query_sql",
 ];
 
 pub struct AntigravityAdapter {
@@ -162,7 +162,7 @@ impl IngestAdapter for AntigravityAdapter {
                         let cleaned = maybe_redact(&extracted, cfg.redact_secrets);
                         inferred_title = Some(derive_session_title(&cleaned));
                         let content_size = cleaned.len() as i64;
-                        let metadata_json = build_metadata_json(&record, None);
+                        let metadata_json = build_metadata_json(&record);
 
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
@@ -187,8 +187,49 @@ impl IngestAdapter for AntigravityAdapter {
                 }
             }
             "PLANNER_RESPONSE" => {
-                let norm_thinking = record.thinking.as_deref().map(normalize_newlines);
-                let mut step_metadata = build_metadata_json(&record, norm_thinking.as_deref());
+                let mut step_metadata = build_metadata_json(&record);
+                let has_msg = record
+                    .content
+                    .as_deref()
+                    .is_some_and(|raw| !normalize_newlines(raw).trim().is_empty());
+                let has_kept_tool_call = record
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| calls.iter().any(|c| !is_self_memory_tool(c)));
+
+                if let Some(raw_thinking) = record.thinking.as_deref() {
+                    let norm_thinking = normalize_newlines(raw_thinking);
+                    if !norm_thinking.trim().is_empty() {
+                        let no_b64 = strip_base64_noise(&norm_thinking);
+                        let cleaned = maybe_redact(&no_b64, cfg.redact_secrets);
+                        let content_size = cleaned.len() as i64;
+                        let thinking_metadata = if !has_msg && !has_kept_tool_call {
+                            step_metadata.take()
+                        } else {
+                            None
+                        };
+
+                        outcome.events.push(EventInput {
+                            session_id: file.session_id.clone(),
+                            external_id: format!(
+                                "antigravity:{}:{}:thinking",
+                                file.session_id, step_index
+                            ),
+                            seq: step_index * 100,
+                            timestamp: timestamp.clone(),
+                            role: Role::Assistant,
+                            event_type: EventType::Thinking,
+                            tool_name: None,
+                            content: cleaned,
+                            content_size,
+                            truncated: false,
+                            source_file: Some(source_file_str.clone()),
+                            source_line: Some(line_number as i64),
+                            source_byte_offset: None,
+                            metadata_json: thinking_metadata,
+                        });
+                    }
+                }
 
                 if let Some(raw_content) = record.content.as_deref() {
                     let norm_content = normalize_newlines(raw_content);
@@ -202,7 +243,7 @@ impl IngestAdapter for AntigravityAdapter {
                                 "antigravity:{}:{}:msg",
                                 file.session_id, step_index
                             ),
-                            seq: step_index * 100,
+                            seq: step_index * 100 + 1,
                             timestamp: timestamp.clone(),
                             role: Role::Assistant,
                             event_type: EventType::Message,
@@ -220,7 +261,7 @@ impl IngestAdapter for AntigravityAdapter {
 
                 if let Some(calls) = record.tool_calls.as_ref() {
                     for (idx, call) in calls.iter().enumerate() {
-                        if is_ui_only_tool(&call.name) || is_self_memory_tool(call) {
+                        if is_self_memory_tool(call) {
                             continue;
                         }
                         if inferred_project.is_none() {
@@ -237,7 +278,7 @@ impl IngestAdapter for AntigravityAdapter {
                                 "antigravity:{}:{}:tc:{}",
                                 file.session_id, step_index, idx
                             ),
-                            seq: step_index * 100 + 1 + idx as i64,
+                            seq: step_index * 100 + 2 + idx as i64,
                             timestamp: timestamp.clone(),
                             role: Role::Assistant,
                             event_type: EventType::ToolCall,
@@ -291,7 +332,7 @@ impl IngestAdapter for AntigravityAdapter {
                                 source_file: Some(source_file_str),
                                 source_line: Some(line_number as i64),
                                 source_byte_offset: None,
-                                metadata_json: build_metadata_json(&record, None),
+                                metadata_json: build_metadata_json(&record),
                             });
 
                             outcome.session = Some(SessionRecord {
@@ -309,10 +350,7 @@ impl IngestAdapter for AntigravityAdapter {
                     }
 
                     let stripped = strip_tool_timestamps(&norm_raw);
-                    if !is_trivial_ui_result(&stripped)
-                        && !is_self_memory_result(&stripped)
-                        && !stripped.trim().is_empty()
-                    {
+                    if !is_self_memory_result(&stripped) && !stripped.trim().is_empty() {
                         let no_b64 = strip_base64_noise(&stripped);
                         let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
                         let original_size = redacted.len() as i64;
@@ -347,7 +385,7 @@ impl IngestAdapter for AntigravityAdapter {
                             source_file: Some(source_file_str),
                             source_line: Some(line_number as i64),
                             source_byte_offset: None,
-                            metadata_json: build_metadata_json(&record, None),
+                            metadata_json: build_metadata_json(&record),
                         });
                     }
                 }
@@ -448,10 +486,6 @@ fn maybe_redact(text: &str, enabled: bool) -> String {
     }
 }
 
-fn is_ui_only_tool(name: &str) -> bool {
-    UI_ONLY_TOOLS.contains(&name)
-}
-
 fn is_self_memory_tool(call: &RawToolCall) -> bool {
     let lower = call.name.to_ascii_lowercase();
     for tool in SELF_MEMORY_TOOLS {
@@ -502,7 +536,9 @@ fn is_self_memory_result(stripped: &str) -> bool {
                 && trimmed.contains("\"truncated_in_db\""))
             || (trimmed.contains("\"budget_reached\"")
                 && trimmed.contains("\"sync\"")
-                && (trimmed.contains("\"hits\"") || trimmed.contains("\"sessions\""))))
+                && (trimmed.contains("\"hits\"")
+                    || trimmed.contains("\"sessions\"")
+                    || (trimmed.contains("\"columns\"") && trimmed.contains("\"row_count\"")))))
 }
 
 fn extract_user_request(raw: &str) -> String {
@@ -522,11 +558,6 @@ fn strip_tool_timestamps(raw: &str) -> String {
         }
     }
     lines.collect::<Vec<_>>().join("\n")
-}
-
-fn is_trivial_ui_result(stripped: &str) -> bool {
-    let t = stripped.trim();
-    t.is_empty() || t == "OK"
 }
 
 fn derive_session_title(user_text: &str) -> String {
@@ -567,7 +598,7 @@ fn infer_project_path_from_args(args: &Value) -> Option<String> {
     None
 }
 
-fn build_metadata_json(record: &RawTranscriptLine, thinking: Option<&str>) -> Option<String> {
+fn build_metadata_json(record: &RawTranscriptLine) -> Option<String> {
     let mut map = serde_json::Map::new();
     if let Some(m) = &record.model {
         map.insert("model".into(), json!(m));
@@ -583,9 +614,6 @@ fn build_metadata_json(record: &RawTranscriptLine, thinking: Option<&str>) -> Op
     }
     if let Some(v) = record.output_tokens {
         map.insert("output_tokens".into(), json!(v));
-    }
-    if let Some(th) = thinking.map(str::trim).filter(|t| !t.is_empty()) {
-        map.insert("thinking".into(), json!(th));
     }
     if map.is_empty() {
         None
@@ -671,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_ui_only_tools_and_keeps_thinking_in_metadata() {
+    fn preserves_ui_tools_ok_results_and_emits_thinking_events() {
         let adapter = AntigravityAdapter::new(PathBuf::from("."));
         let file = DiscoveredFile {
             source_agent: "antigravity".into(),
@@ -684,16 +712,29 @@ mod tests {
 
         let line = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T04:29:01Z","model":"gemini-4","thinking":"internal thought","tool_calls":[{"name":"update_focus","args":{"focus":"test"}},{"name":"run_command","args":{"CommandLine":"ls"}}]}"#;
         let out = adapter.parse_line(&file, 2, line, &cfg).unwrap();
-        assert_eq!(out.events.len(), 1);
-        assert_eq!(out.events[0].tool_name.as_deref(), Some("run_command"));
-        assert!(out.events[0]
+        assert_eq!(out.events.len(), 3);
+        assert_eq!(out.events[0].event_type, EventType::Thinking);
+        assert_eq!(out.events[0].content, "internal thought");
+        assert!(out.events[0].metadata_json.is_none());
+        assert_eq!(out.events[1].event_type, EventType::ToolCall);
+        assert_eq!(out.events[1].tool_name.as_deref(), Some("update_focus"));
+        assert!(out.events[1]
+            .metadata_json
+            .as_deref()
+            .unwrap()
+            .contains("gemini-4"));
+        assert!(!out.events[1]
             .metadata_json
             .as_deref()
             .unwrap()
             .contains("internal thought"));
+        assert_eq!(out.events[2].event_type, EventType::ToolCall);
+        assert_eq!(out.events[2].tool_name.as_deref(), Some("run_command"));
 
         let ok_line = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-07T04:29:08Z","content":"Created At: 2026-12-07T13:29:08+09:00\nCompleted At: 2026-12-07T13:29:09+09:00\nOK"}"#;
         let ok_out = adapter.parse_line(&file, 3, ok_line, &cfg).unwrap();
-        assert!(ok_out.events.is_empty());
+        assert_eq!(ok_out.events.len(), 1);
+        assert_eq!(ok_out.events[0].event_type, EventType::ToolResult);
+        assert_eq!(ok_out.events[0].content, "OK");
     }
 }

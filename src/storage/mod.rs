@@ -1,6 +1,5 @@
-pub mod curated_memory;
-pub mod curation;
 pub mod query;
+pub mod sql;
 pub mod usage;
 pub mod writer;
 
@@ -11,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 pub struct Storage {
     conn: Connection,
@@ -305,86 +304,18 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute("PRAGMA user_version = 2", [])?;
     }
 
-    if version < 3 {
+    if version < 5 {
         conn.execute_batch(
             "
-            CREATE TABLE IF NOT EXISTS event_curation (
-                event_id          INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
-                kind              TEXT NOT NULL,
-                confidence        REAL NOT NULL,
-                worth_saving_prob REAL NOT NULL,
-                model_name        TEXT NOT NULL,
-                classified_at     TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_event_curation_kind
-                ON event_curation(kind, worth_saving_prob DESC);
+            DROP TRIGGER IF EXISTS curated_memories_ai;
+            DROP TRIGGER IF EXISTS curated_memories_ad;
+            DROP TRIGGER IF EXISTS curated_memories_au;
+            DROP TABLE IF EXISTS curated_memories_fts;
+            DROP TABLE IF EXISTS curated_memories;
+            DROP TABLE IF EXISTS event_curation;
             ",
         )
-        .context("failed to execute v3 event_curation schema migration")?;
-        conn.execute("PRAGMA user_version = 3", [])?;
-    }
-
-    if version < 4 {
-        conn.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS curated_memories (
-                id                INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind              TEXT NOT NULL,
-                project_path      TEXT,
-                topic_key         TEXT,
-                title             TEXT NOT NULL,
-                summary           TEXT NOT NULL,
-                details           TEXT,
-                tags              TEXT NOT NULL DEFAULT '[]',
-                source_session_id TEXT,
-                source_event_ids  TEXT NOT NULL DEFAULT '[]',
-                status            TEXT NOT NULL DEFAULT 'active',
-                superseded_by     INTEGER REFERENCES curated_memories(id) ON DELETE SET NULL,
-                recall_count      INTEGER NOT NULL DEFAULT 0,
-                last_recalled_at  TEXT,
-                created_at        TEXT NOT NULL,
-                updated_at        TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_curated_memories_status_kind
-                ON curated_memories(status, kind, updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_curated_memories_topic
-                ON curated_memories(topic_key, status);
-            CREATE INDEX IF NOT EXISTS idx_curated_memories_project
-                ON curated_memories(project_path, status, updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_curated_memories_session
-                ON curated_memories(source_session_id);
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS curated_memories_fts USING fts5(
-                title,
-                summary,
-                details,
-                tags,
-                content='curated_memories',
-                content_rowid='id',
-                tokenize='trigram'
-            );
-
-            CREATE TRIGGER IF NOT EXISTS curated_memories_ai AFTER INSERT ON curated_memories BEGIN
-                INSERT INTO curated_memories_fts(rowid, title, summary, details, tags)
-                VALUES (new.id, new.title, new.summary, COALESCE(new.details, ''), new.tags);
-            END;
-
-            CREATE TRIGGER IF NOT EXISTS curated_memories_ad AFTER DELETE ON curated_memories BEGIN
-                INSERT INTO curated_memories_fts(curated_memories_fts, rowid, title, summary, details, tags)
-                VALUES ('delete', old.id, old.title, old.summary, COALESCE(old.details, ''), old.tags);
-            END;
-
-            CREATE TRIGGER IF NOT EXISTS curated_memories_au AFTER UPDATE OF title, summary, details, tags ON curated_memories BEGIN
-                INSERT INTO curated_memories_fts(curated_memories_fts, rowid, title, summary, details, tags)
-                VALUES ('delete', old.id, old.title, old.summary, COALESCE(old.details, ''), old.tags);
-                INSERT INTO curated_memories_fts(rowid, title, summary, details, tags)
-                VALUES (new.id, new.title, new.summary, COALESCE(new.details, ''), new.tags);
-            END;
-            ",
-        )
-        .context("failed to execute v4 curated_memories schema migration")?;
+        .context("failed to execute v5 legacy table cleanup migration")?;
         conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])?;
     }
 
@@ -414,4 +345,109 @@ pub fn unix_now_string() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     secs.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v4_db_migrates_to_v5_dropping_legacy_tables_and_preserving_core_data() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db_path = tmp.path();
+
+        {
+            let conn = Connection::open(db_path).unwrap();
+            configure_connection(&conn).unwrap();
+            migrate(&conn).unwrap();
+            // Simulate a pre-existing v4 database with legacy curation & curated_memories objects.
+            conn.execute_batch(
+                "
+                INSERT INTO sessions (session_id, source_agent, started_at, updated_at)
+                VALUES ('sess-v4', 'antigravity', '2026-12-01T00:00:00Z', '2026-12-01T00:01:00Z');
+
+                INSERT INTO events (session_id, external_id, seq, timestamp, role, event_type, content, content_size)
+                VALUES ('sess-v4', 'ext-v4-1', 0, '2026-12-01T00:00:30Z', 'user', 'message', 'keep me verbatim', 16);
+
+                INSERT INTO usage_log (ts, caller_agent, tool_name, query, result_count, latency_ms)
+                VALUES ('2026-12-01T00:01:00Z', 'cli', 'cli_search', 'keep', 1, 5);
+
+                CREATE TABLE event_curation (
+                    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    worth_saving_prob REAL NOT NULL,
+                    model_name TEXT NOT NULL,
+                    classified_at TEXT NOT NULL
+                );
+                INSERT INTO event_curation VALUES (1, 'decision', 0.9, 0.9, 'old', '2026-12-01T00:01:00Z');
+
+                CREATE TABLE curated_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    details TEXT,
+                    tags TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE VIRTUAL TABLE curated_memories_fts USING fts5(
+                    title, summary, details, tags,
+                    content='curated_memories', content_rowid='id', tokenize='trigram'
+                );
+                CREATE TRIGGER curated_memories_ai AFTER INSERT ON curated_memories BEGIN
+                    INSERT INTO curated_memories_fts(rowid, title, summary, details, tags)
+                    VALUES (new.id, new.title, new.summary, COALESCE(new.details, ''), new.tags);
+                END;
+                CREATE TRIGGER curated_memories_ad AFTER DELETE ON curated_memories BEGIN
+                    INSERT INTO curated_memories_fts(curated_memories_fts, rowid, title, summary, details, tags)
+                    VALUES ('delete', old.id, old.title, old.summary, COALESCE(old.details, ''), old.tags);
+                END;
+                CREATE TRIGGER curated_memories_au AFTER UPDATE OF title, summary, details, tags ON curated_memories BEGIN
+                    INSERT INTO curated_memories_fts(curated_memories_fts, rowid, title, summary, details, tags)
+                    VALUES ('delete', old.id, old.title, old.summary, COALESCE(old.details, ''), old.tags);
+                    INSERT INTO curated_memories_fts(rowid, title, summary, details, tags)
+                    VALUES (new.id, new.title, new.summary, COALESCE(new.details, ''), new.tags);
+                END;
+                INSERT INTO curated_memories (kind, title, summary) VALUES ('pattern', 'old', 'legacy');
+
+                PRAGMA user_version = 4;
+                ",
+            )
+            .unwrap();
+        }
+
+        let storage = Storage::open(db_path).unwrap();
+        let version: i32 = storage
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+
+        let legacy_objects: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name IN (
+                    'event_curation',
+                    'curated_memories',
+                    'curated_memories_fts',
+                    'curated_memories_ai',
+                    'curated_memories_ad',
+                    'curated_memories_au'
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_objects, 0);
+
+        let stats = storage.stats().unwrap();
+        assert_eq!(stats.session_count, 1);
+        assert_eq!(stats.event_count, 1);
+        let usage_count: i64 = storage
+            .conn()
+            .query_row("SELECT COUNT(*) FROM usage_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usage_count, 1);
+    }
 }

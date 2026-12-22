@@ -799,3 +799,50 @@ fn search_edge_boundaries_date_inversion_project_override_and_offset_overflow() 
     assert_eq!(detail.returned_chars, 0);
     assert!(!detail.has_more);
 }
+
+#[test]
+fn search_and_sessions_support_session_ids_date_range_and_offset() {
+    use agent_memory::domain::ListSessionsQuery;
+
+    let env = FixtureEnv::new();
+    for (sid, ts, text) in [
+        ("sess-p1", "2026-12-01T10:00:00Z", "PAGINATE_KEY first"),
+        ("sess-p2", "2026-12-02T10:00:00Z", "PAGINATE_KEY second"),
+        ("sess-p3", "2026-12-03T10:00:00Z", "PAGINATE_KEY third"),
+    ] {
+        env.write_session_lines(sid, &[user_line(0, ts, text)]);
+    }
+
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    // Search with session_ids + offset (with per-session cap active)
+    let page = storage
+        .search(&SearchQuery {
+            query: "PAGINATE_KEY".into(),
+            session_ids: Some(vec!["sess-p1".into(), "sess-p2".into(), "sess-p3".into()]),
+            sort: SortOrder::Recent,
+            max_per_session: Some(1),
+            offset: 1,
+            limit: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].session_id, "sess-p2");
+
+    // ListSessionsQuery with date range + session_ids + offset
+    let sessions = storage
+        .list_sessions(&ListSessionsQuery {
+            session_ids: Some(vec!["sess-p1".into(), "sess-p2".into()]),
+            date_from: Some("2026-12-01".into()),
+            date_to: Some("2026-12-02".into()),
+            include_subagents: false,
+            offset: 1,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, "sess-p1");
+}

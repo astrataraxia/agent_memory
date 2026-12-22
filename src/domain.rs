@@ -74,6 +74,7 @@ impl FromStr for Role {
 #[serde(rename_all = "snake_case")]
 pub enum EventType {
     Message,
+    Thinking,
     ToolCall,
     ToolResult,
 }
@@ -82,6 +83,7 @@ impl EventType {
     pub fn as_str(&self) -> &'static str {
         match self {
             EventType::Message => "message",
+            EventType::Thinking => "thinking",
             EventType::ToolCall => "tool_call",
             EventType::ToolResult => "tool_result",
         }
@@ -94,67 +96,14 @@ impl FromStr for EventType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "message" => Ok(EventType::Message),
+            "thinking" => Ok(EventType::Thinking),
             "tool_call" => Ok(EventType::ToolCall),
             "tool_result" => Ok(EventType::ToolResult),
             other => Err(anyhow!(
-                "invalid event_type '{}'; expected one of: message, tool_call, tool_result",
+                "invalid event_type '{}'; expected one of: message, thinking, tool_call, tool_result",
                 other
             )),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CurationKind {
-    Decision,
-    Preference,
-    Resolution,
-    Noise,
-}
-
-impl CurationKind {
-    pub const ALL: [Self; 4] = [
-        Self::Decision,
-        Self::Preference,
-        Self::Resolution,
-        Self::Noise,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Decision => "decision",
-            Self::Preference => "preference",
-            Self::Resolution => "resolution",
-            Self::Noise => "noise",
-        }
-    }
-
-    pub fn is_worth_saving(self) -> bool {
-        !matches!(self, Self::Noise)
-    }
-}
-
-impl FromStr for CurationKind {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "decision" => Ok(Self::Decision),
-            "preference" => Ok(Self::Preference),
-            "resolution" => Ok(Self::Resolution),
-            "noise" => Ok(Self::Noise),
-            other => Err(anyhow!(
-                "invalid curation_kind '{}'; expected one of: decision, preference, resolution, noise",
-                other
-            )),
-        }
-    }
-}
-
-impl std::fmt::Display for CurationKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -162,104 +111,12 @@ pub const TOOL_SEARCH_MEMORY: &str = "search_memory";
 pub const TOOL_GET_SESSION_CONTEXT: &str = "get_session_context";
 pub const TOOL_GET_EVENT_DETAIL: &str = "get_event_detail";
 pub const TOOL_LIST_RECENT_SESSIONS: &str = "list_recent_sessions";
-pub const TOOL_REMEMBER: &str = "remember";
-pub const TOOL_RECALL: &str = "recall";
+pub const TOOL_QUERY_SQL: &str = "query_sql";
 pub const CLI_TOOL_SEARCH: &str = "cli_search";
 pub const CLI_TOOL_CONTEXT: &str = "cli_context";
 pub const CLI_TOOL_DETAIL: &str = "cli_detail";
 pub const CLI_TOOL_SESSIONS: &str = "cli_sessions";
-pub const CLI_TOOL_REMEMBER: &str = "cli_remember";
-pub const CLI_TOOL_RECALL: &str = "cli_recall";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CuratedMemoryKind {
-    Pattern,
-    Troubleshooting,
-    Preference,
-    SessionSummary,
-}
-
-impl CuratedMemoryKind {
-    pub const ALL: [Self; 4] = [
-        Self::Pattern,
-        Self::Troubleshooting,
-        Self::Preference,
-        Self::SessionSummary,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pattern => "pattern",
-            Self::Troubleshooting => "troubleshooting",
-            Self::Preference => "preference",
-            Self::SessionSummary => "session_summary",
-        }
-    }
-}
-
-impl FromStr for CuratedMemoryKind {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pattern" => Ok(Self::Pattern),
-            "troubleshooting" => Ok(Self::Troubleshooting),
-            "preference" => Ok(Self::Preference),
-            "session_summary" => Ok(Self::SessionSummary),
-            other => Err(anyhow!(
-                "invalid curated memory kind '{}'; expected one of: pattern, troubleshooting, preference, session_summary",
-                other
-            )),
-        }
-    }
-}
-
-impl std::fmt::Display for CuratedMemoryKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CuratedMemoryStatus {
-    Active,
-    Superseded,
-    Archived,
-}
-
-impl CuratedMemoryStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Superseded => "superseded",
-            Self::Archived => "archived",
-        }
-    }
-}
-
-impl FromStr for CuratedMemoryStatus {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "active" => Ok(Self::Active),
-            "superseded" => Ok(Self::Superseded),
-            "archived" => Ok(Self::Archived),
-            other => Err(anyhow!(
-                "invalid curated memory status '{}'; expected one of: active, superseded, archived",
-                other
-            )),
-        }
-    }
-}
-
-impl std::fmt::Display for CuratedMemoryStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub const CLI_TOOL_SQL: &str = "cli_sql";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -326,15 +183,15 @@ pub struct SearchQuery {
     pub project: Option<String>,
     pub boost_project: Option<String>,
     pub session_id: Option<String>,
+    pub session_ids: Option<Vec<String>>,
     pub role: Option<Role>,
     pub event_type: Option<EventType>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
-    pub curated_only: bool,
-    pub curation_kind: Option<CurationKind>,
     pub include_subagents: bool,
     pub max_per_session: Option<usize>,
     pub sort: SortOrder,
+    pub offset: usize,
     pub limit: usize,
 }
 
@@ -346,18 +203,56 @@ impl Default for SearchQuery {
             project: None,
             boost_project: None,
             session_id: None,
+            session_ids: None,
             role: None,
             event_type: None,
             date_from: None,
             date_to: None,
-            curated_only: false,
-            curation_kind: None,
             include_subagents: true,
             max_per_session: None,
             sort: SortOrder::default(),
+            offset: 0,
             limit: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListSessionsQuery {
+    pub project: Option<String>,
+    pub source_agent: Option<String>,
+    pub session_ids: Option<Vec<String>>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub include_subagents: bool,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlQueryOptions {
+    pub max_rows: usize,
+    pub timeout_ms: u64,
+    pub max_cell_chars: usize,
+}
+
+impl Default for SqlQueryOptions {
+    fn default() -> Self {
+        Self {
+            max_rows: 100,
+            timeout_ms: 2_000,
+            max_cell_chars: 2_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: usize,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,8 +391,6 @@ pub struct SyncReport {
     pub remaining_files: usize,
     pub elapsed_ms: u128,
     pub budget_reached: bool,
-    #[serde(default)]
-    pub events_curated: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,68 +431,4 @@ pub struct UsageSummary {
     pub avg_latency_ms: f64,
     pub calls_by_tool: Vec<ToolUsageCount>,
     pub calls_by_agent: Vec<AgentUsageCount>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CuratedMemoryInput {
-    pub kind: CuratedMemoryKind,
-    pub project_path: Option<String>,
-    pub topic_key: Option<String>,
-    pub title: String,
-    pub summary: String,
-    pub details: Option<String>,
-    pub tags: Vec<String>,
-    pub source_session_id: Option<String>,
-    pub source_event_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CuratedMemoryRecord {
-    pub id: i64,
-    pub kind: CuratedMemoryKind,
-    pub project_path: Option<String>,
-    pub topic_key: Option<String>,
-    pub title: String,
-    pub summary: String,
-    pub details: Option<String>,
-    pub tags: Vec<String>,
-    pub source_session_id: Option<String>,
-    pub source_event_ids: Vec<i64>,
-    pub status: CuratedMemoryStatus,
-    pub superseded_by: Option<i64>,
-    pub recall_count: i64,
-    pub last_recalled_at: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RememberResult {
-    pub id: i64,
-    pub kind: CuratedMemoryKind,
-    pub topic_key: Option<String>,
-    pub superseded_id: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct RecallQuery {
-    pub query: Option<String>,
-    pub kind: Option<CuratedMemoryKind>,
-    pub project_path: Option<String>,
-    pub include_global: bool,
-    pub topic_key: Option<String>,
-    pub status: Option<CuratedMemoryStatus>,
-    pub list_topics: bool,
-    pub record_recall: bool,
-    pub limit: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnsummarizedSession {
-    pub session_id: String,
-    pub source_agent: String,
-    pub project_path: Option<String>,
-    pub title: Option<String>,
-    pub message_count: i64,
-    pub updated_at: String,
 }

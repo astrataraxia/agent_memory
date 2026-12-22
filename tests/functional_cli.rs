@@ -264,11 +264,7 @@ fn cli_usage_records_search_context_and_respects_opt_out() {
 }
 
 #[test]
-fn cli_curation_filters_sync_no_curate_and_weird_inputs() {
-    use agent_memory::decision::CurationPrediction;
-    use agent_memory::domain::CurationKind;
-    use std::collections::BTreeMap;
-
+fn cli_edge_inputs_usage_and_empty_stats() {
     let env = FixtureEnv::new();
     env.write_session_lines(
         "sess-cli-edge",
@@ -284,86 +280,18 @@ fn cli_curation_filters_sync_no_curate_and_weird_inputs() {
         ],
     );
 
-    // 1. sync --no-curate --json must skip auto-curation (events_curated == 0)
-    let (ok, out, err) = run_cli(&env, &["--json", "sync", "--no-curate"]);
-    assert!(ok, "sync --no-curate failed: {}", err);
+    let (ok, out, err) = run_cli(&env, &["--json", "sync"]);
+    assert!(ok, "sync failed: {}", err);
     let rep: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(rep["events_inserted"], 2);
-    assert_eq!(rep["events_curated"], 0);
 
-    // Seed curation labels directly so test does not depend on external ONNX model files
-    {
-        let storage = env.open_storage();
-        let rows = storage.list_uncurated_events(10, true).unwrap();
-        assert_eq!(rows.len(), 2);
-        storage
-            .upsert_event_curation(
-                rows[0].0,
-                &CurationPrediction {
-                    kind: CurationKind::Decision,
-                    confidence: 0.94,
-                    worth_saving_prob: 0.94,
-                    worth_saving: true,
-                    probs: BTreeMap::new(),
-                },
-                "test",
-            )
-            .unwrap();
-        storage
-            .upsert_event_curation(
-                rows[1].0,
-                &CurationPrediction {
-                    kind: CurationKind::Noise,
-                    confidence: 0.99,
-                    worth_saving_prob: 0.01,
-                    worth_saving: false,
-                    probs: BTreeMap::new(),
-                },
-                "test",
-            )
-            .unwrap();
-    }
+    let (ok, out, err) = run_cli(&env, &["--json", "search", "CLI_EDGE_KEY", "--no-sync"]);
+    assert!(ok, "search failed: {}", err);
+    let hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(hits.len(), 2);
+    let ev_id = hits[0]["event_id"].as_i64().unwrap().to_string();
 
-    // 2. search --curated-only & --kind decision
-    let (ok, out, err) = run_cli(
-        &env,
-        &[
-            "--json",
-            "search",
-            "CLI_EDGE_KEY",
-            "--curated-only",
-            "--no-sync",
-        ],
-    );
-    assert!(ok, "search --curated-only failed: {}", err);
-    let curated_hits: Vec<Value> = serde_json::from_str(&out).unwrap();
-    assert_eq!(curated_hits.len(), 1);
-    let ev_id = curated_hits[0]["event_id"].as_i64().unwrap().to_string();
-
-    let (ok, out, err) = run_cli(
-        &env,
-        &[
-            "--json",
-            "search",
-            "CLI_EDGE_KEY",
-            "--kind",
-            "NOISE",
-            "--no-sync",
-        ],
-    );
-    assert!(ok, "search --kind NOISE failed: {}", err);
-    let noise_hits: Vec<Value> = serde_json::from_str(&out).unwrap();
-    assert_eq!(noise_hits.len(), 1);
-    assert_ne!(noise_hits[0]["event_id"], curated_hits[0]["event_id"]);
-
-    // 3. Invalid --kind, invalid --since, missing IDs, missing model dir -> non-zero exit
-    let (ok, _, err) = run_cli(
-        &env,
-        &["search", "CLI_EDGE_KEY", "--kind", "bogus", "--no-sync"],
-    );
-    assert!(!ok, "invalid --kind must fail");
-    assert!(err.contains("invalid curation_kind"));
-
+    // Invalid --since and missing IDs -> non-zero exit
     let (ok, _, err) = run_cli(&env, &["usage", "--since", "not_a_window"]);
     assert!(!ok, "invalid --since must fail");
     assert!(!err.is_empty());
@@ -374,25 +302,19 @@ fn cli_curation_filters_sync_no_curate_and_weird_inputs() {
     let (ok, _, _) = run_cli(&env, &["detail", "999999"]);
     assert!(!ok, "missing detail event_id must fail");
 
-    let (ok, _, _) = run_cli(
-        &env,
-        &["curate", "--model-dir", "/non_existent_model_dir_xyz"],
-    );
-    assert!(!ok, "curate with missing model dir must fail");
-
-    // 4. detail with offset past end of content returns empty slice cleanly
+    // detail with offset past end of content returns empty slice cleanly
     let (ok, out, err) = run_cli(&env, &["--json", "detail", &ev_id, "--offset", "999999"]);
     assert!(ok, "detail past offset failed: {}", err);
     let detail: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(detail["returned_chars"], 0);
     assert_eq!(detail["has_more"], false);
 
-    // 5. delete-session for non-existent session succeeds with 0 events
+    // delete-session for non-existent session succeeds with 0 events
     let (ok, out, err) = run_cli(&env, &["delete-session", "no-such-session-id"]);
     assert!(ok, "delete non-existent session failed: {}", err);
     assert!(out.contains("0 events"));
 
-    // 6. human-readable usage output formatting (with calls & empty DB n/a MRR)
+    // human-readable usage output formatting (with calls & empty DB n/a MRR)
     let (ok, out, err) = run_cli(&env, &["usage", "--since", "all"]);
     assert!(ok, "human usage failed: {}", err);
     assert!(out.contains("Usage summary (since all):"));
@@ -473,4 +395,98 @@ fn report_generates_self_contained_html_and_json() {
     let (ok, _, err) = run_cli(&env, &["report", "--since", "bad_window"]);
     assert!(!ok, "invalid --since should fail");
     assert!(!err.is_empty());
+}
+
+#[test]
+fn cli_sql_readonly_and_scoped_filters_pagination() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-cli-s1",
+        &[user_line(0, "2026-12-01T10:00:00Z", "CLI_SCOPE_KEY one")],
+    );
+    env.write_session_lines(
+        "sess-cli-s2",
+        &[user_line(0, "2026-12-05T10:00:00Z", "CLI_SCOPE_KEY two")],
+    );
+    env.write_session_lines(
+        "sess-cli-s3",
+        &[user_line(0, "2026-12-10T10:00:00Z", "CLI_SCOPE_KEY three")],
+    );
+
+    let (ok, _, err) = run_cli(&env, &["sync"]);
+    assert!(ok, "sync failed: {}", err);
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "sql",
+            "SELECT COUNT(*) AS cnt FROM events",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "sql --json failed: {}", err);
+    let sql_json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(sql_json["row_count"], 1);
+    assert_eq!(sql_json["rows"][0][0], 3);
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "sql",
+            "SELECT session_id FROM sessions ORDER BY session_id",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "sql text failed: {}", err);
+    assert!(out.contains("Rows: 3"));
+    assert!(out.contains("sess-cli-s2"));
+
+    // Write SQL must exit non-zero and leave DB intact
+    let (ok, _, _) = run_cli(&env, &["sql", "DELETE FROM events", "--no-sync"]);
+    assert!(!ok, "DELETE sql must fail");
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "search",
+            "CLI_SCOPE_KEY",
+            "--session-id",
+            "sess-cli-s1",
+            "--session-id",
+            "sess-cli-s2",
+            "--recent",
+            "--offset",
+            "1",
+            "--limit",
+            "1",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "scoped search failed: {}", err);
+    let hits: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], "sess-cli-s1");
+
+    let (ok, out, err) = run_cli(
+        &env,
+        &[
+            "--json",
+            "sessions",
+            "--from",
+            "2026-12-01",
+            "--to",
+            "2026-12-06",
+            "--offset",
+            "1",
+            "--limit",
+            "10",
+            "--no-sync",
+        ],
+    );
+    assert!(ok, "scoped sessions failed: {}", err);
+    let sessions: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session_id"], "sess-cli-s1");
 }

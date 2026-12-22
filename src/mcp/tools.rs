@@ -1,32 +1,28 @@
 use crate::config::Config;
 use crate::domain::{
-    CuratedMemoryInput, CuratedMemoryKind, CuratedMemoryStatus, CurationKind, EventType,
-    RecallQuery, Role, SearchQuery, SortOrder, TOOL_GET_EVENT_DETAIL, TOOL_GET_SESSION_CONTEXT,
-    TOOL_LIST_RECENT_SESSIONS, TOOL_RECALL, TOOL_REMEMBER, TOOL_SEARCH_MEMORY,
+    EventType, ListSessionsQuery, Role, SearchQuery, SortOrder, SqlQueryOptions,
+    TOOL_GET_EVENT_DETAIL, TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_QUERY_SQL,
+    TOOL_SEARCH_MEMORY,
 };
 use crate::ingest;
 use crate::mcp::format::{
     format_context_compact, format_detail_compact, format_details_batch_compact,
-    format_recall_compact, format_remember_compact, format_search_compact, format_sessions_compact,
-    frame_untrusted, BatchDetailItem,
+    format_search_compact, format_sessions_compact, format_sql_compact, frame_untrusted,
+    BatchDetailItem,
 };
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const SYNC_COOLDOWN: Duration = Duration::from_secs(5);
-const BG_CURATE_BUDGET: Duration = Duration::from_secs(10);
 
 pub struct SyncCoordinator {
     in_progress: Mutex<bool>,
     done_cvar: Condvar,
     last_sync_at: Mutex<Option<Instant>>,
-    curating: Arc<AtomicBool>,
 }
 
 impl SyncCoordinator {
@@ -35,55 +31,7 @@ impl SyncCoordinator {
             in_progress: Mutex::new(initial_in_progress),
             done_cvar: Condvar::new(),
             last_sync_at: Mutex::new(None),
-            curating: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Spawns a non-blocking background thread to curate unclassified messages if
-    /// `auto_curate` is enabled and the local ONNX model is available.
-    /// At most one background curation task runs at a time per coordinator.
-    pub fn spawn_background_curation(&self, cfg: &Config) {
-        if !crate::decision::is_auto_curate_ready(cfg) {
-            return;
-        }
-        if self
-            .curating
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-
-        let bg_cfg = cfg.clone();
-        let flag = Arc::clone(&self.curating);
-        thread::spawn(move || {
-            struct ResetGuard(Arc<AtomicBool>);
-            impl Drop for ResetGuard {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
-                }
-            }
-            let _guard = ResetGuard(flag);
-
-            match Storage::open(&bg_cfg.db_path) {
-                Ok(bg_storage) => {
-                    if let Err(err) = crate::decision::curate_pending_best_effort(
-                        &bg_storage,
-                        &bg_cfg,
-                        bg_cfg.auto_curate_limit,
-                        Some(BG_CURATE_BUDGET),
-                    ) {
-                        eprintln!("[agent-memory] background auto-curate warning: {}", err);
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[agent-memory] background auto-curate storage open error: {}",
-                        err
-                    );
-                }
-            }
-        });
     }
 
     pub fn mark_finished(&self) {
@@ -160,6 +108,11 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional exact session_id filter."
                     },
+                    "session_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of exact session_ids to restrict search to."
+                    },
                     "role": {
                         "type": "string",
                         "enum": ["user", "assistant", "tool", "system"],
@@ -167,7 +120,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "event_type": {
                         "type": "string",
-                        "enum": ["message", "tool_call", "tool_result"],
+                        "enum": ["message", "thinking", "tool_call", "tool_result"],
                         "description": "Optional event type filter."
                     },
                     "date_from": {
@@ -177,16 +130,6 @@ pub fn tool_definitions() -> Value {
                     "date_to": {
                         "type": "string",
                         "description": "Optional upper timestamp bound (ISO-8601, e.g. '2026-12-07')."
-                    },
-                    "curated_only": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Return only curated signal events (decision, preference, resolution)."
-                    },
-                    "curation_kind": {
-                        "type": "string",
-                        "enum": CurationKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
-                        "description": "Filter by exact curation kind."
                     },
                     "include_subagents": {
                         "type": "boolean",
@@ -204,6 +147,12 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["relevance", "recent"],
                         "description": "Sort by composite relevance (default) or most recent timestamp."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Pagination offset into ranked/sorted results."
                     },
                     "limit": {
                         "type": "integer",
@@ -320,15 +269,34 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional agent filter (e.g. 'antigravity', 'opencode')."
                     },
+                    "session_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of exact session_ids to include."
+                    },
+                    "date_from": {
+                        "type": "string",
+                        "description": "Optional lower updated_at bound (ISO-8601, e.g. '2026-12-01'). Alias: from_date."
+                    },
+                    "date_to": {
+                        "type": "string",
+                        "description": "Optional upper updated_at bound (ISO-8601, e.g. '2026-12-07'). Alias: to_date."
+                    },
                     "include_subagents": {
                         "type": "boolean",
                         "default": false,
                         "description": "Include internal subagent sessions in the listing (default: false)."
                     },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Pagination offset."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 50,
+                        "maximum": 100,
                         "default": 10
                     },
                     "response_format": {
@@ -341,114 +309,37 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "remember",
-            "description": "Save a curated memory (pattern, troubleshooting, preference, or session_summary) while keeping raw logs intact. Use topic_key (e.g. 'infra/nfs-mount') to supersede older versions of the same topic; check existing topics first with recall(list_topics=true) to avoid duplicates.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["kind", "title", "summary"],
-                "properties": {
-                    "kind": {
-                        "type": "string",
-                        "enum": ["pattern", "troubleshooting", "preference", "session_summary"],
-                        "description": "pattern (how/why something succeeded), troubleshooting (recurring issue + fix), preference (ongoing user rule/style), or session_summary (compressed session recap)."
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "One-line concise title shown in compact recall indexes."
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "Core takeaway, decision rationale, or checklist (3-5 lines)."
-                    },
-                    "details": {
-                        "type": "string",
-                        "description": "Optional detailed commands, snippets, or context."
-                    },
-                    "project_path": {
-                        "type": "string",
-                        "description": "Optional project path scope. Omit for global/cross-project knowledge."
-                    },
-                    "topic_key": {
-                        "type": "string",
-                        "description": "Normalized topic slug (e.g. 'infra/nfs-mount'). Reusing an existing topic_key in the same scope supersedes the previous active entry."
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Optional lowercase keyword tags."
-                    },
-                    "source_session_id": {
-                        "type": "string",
-                        "description": "Optional session_id this memory was distilled from."
-                    },
-                    "source_event_ids": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "description": "Optional raw event IDs supporting this memory."
-                    },
-                    "response_format": {
-                        "type": "string",
-                        "enum": ["compact", "json"],
-                        "default": "compact"
-                    }
-                }
-            }
-        },
-        {
-            "name": "recall",
-            "description": "Recall curated memories (patterns, troubleshooting playbooks, preferences, session summaries) before searching raw logs. Supports FTS5 + Korean short-token search, project scoping (with global fallback), and list_topics=true to inspect active topic_keys.",
+            "name": "query_sql",
+            "description": "Run a single read-only SQLite query (SELECT/WITH/EXPLAIN SELECT) over the raw event log database for aggregations, multi-filter exploration, timeline analysis, or FTS5 joins. Tables: sessions(session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at), events(id, session_id, external_id, seq, timestamp, role, event_type, tool_name, content, content_size, truncated, source_file, source_line, source_byte_offset, metadata_json), events_fts(content) [FTS5 trigram, rowid=events.id], usage_log(id, ts, caller_agent, tool_name, query, result_count, latency_ms, relaxed_or). Enforces SQLITE_OPEN_READ_ONLY, PRAGMA query_only=ON, row cap, and timeout.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {
+                    "sql": {
                         "type": "string",
-                        "description": "Optional search keywords."
+                        "description": "Single read-only SELECT, WITH, or EXPLAIN SELECT query (max 8192 chars)."
                     },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["pattern", "troubleshooting", "preference", "session_summary"],
-                        "description": "Optional curated memory kind filter."
-                    },
-                    "project_path": {
-                        "type": "string",
-                        "description": "Optional project path; matching entries are ranked first."
-                    },
-                    "include_global": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Include global (project_path=NULL) entries alongside project_path matches (default: true)."
-                    },
-                    "topic_key": {
-                        "type": "string",
-                        "description": "Optional exact topic_key filter."
-                    },
-                    "status": {
-                        "type": "string",
-                        "enum": ["active", "superseded", "archived"],
-                        "default": "active"
-                    },
-                    "list_topics": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Return compact 1-line topic index (id, kind, topic_key, title) without incrementing recall_count."
-                    },
-                    "include_details": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include full details field in compact output (default: false)."
-                    },
-                    "limit": {
+                    "max_rows": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 100,
-                        "default": 20
+                        "maximum": 500,
+                        "default": 100,
+                        "description": "Maximum rows to return (default: 100, max: 500)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 10000,
+                        "default": 2000,
+                        "description": "Execution timeout in milliseconds (default: 2000, max: 10000)."
                     },
                     "response_format": {
                         "type": "string",
                         "enum": ["compact", "json"],
-                        "default": "compact"
+                        "default": "compact",
+                        "description": "Output format: 'compact' (default, nonce-framed pipe table) or 'json'."
                     }
-                }
+                },
+                "required": ["sql"]
             }
         }
     ])
@@ -534,9 +425,6 @@ fn execute_tool(
                 let adapters = ingest::default_adapters(cfg);
                 let report = ingest::sync_all(storage, &adapters, cfg, Some(budget))?;
                 coordinator.record_sync_now();
-                if report.events_inserted > 0 {
-                    coordinator.spawn_background_curation(cfg);
-                }
                 sync_meta(&report)
             }
             None => json!({
@@ -566,22 +454,18 @@ fn execute_tool(
                 .map(|s| s.parse::<EventType>())
                 .transpose()?;
 
-            let curation_kind = opt_str(args, "curation_kind")
-                .map(|s| s.parse::<CurationKind>())
-                .transpose()?;
-
+            let session_ids = opt_str_vec(args, "session_ids")?;
             let q = SearchQuery {
                 query: query_str.to_string(),
                 source_agent: opt_str(args, "source_agent"),
                 project: opt_str(args, "project"),
                 boost_project: opt_str(args, "boost_project"),
                 session_id: opt_str(args, "session_id"),
+                session_ids: (!session_ids.is_empty()).then_some(session_ids),
                 role,
                 event_type,
-                date_from: opt_str(args, "date_from"),
-                date_to: opt_str(args, "date_to"),
-                curated_only: opt_bool(args, "curated_only", false)?,
-                curation_kind,
+                date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
+                date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
                 include_subagents: opt_bool(args, "include_subagents", true)?,
                 max_per_session: match args.get("max_per_session").and_then(Value::as_u64) {
                     Some(0) => None,
@@ -589,6 +473,7 @@ fn execute_tool(
                     None => Some(2),
                 },
                 sort,
+                offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
                 limit: args
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -752,17 +637,19 @@ fn execute_tool(
         }
         TOOL_LIST_RECENT_SESSIONS => {
             let t0 = Instant::now();
-            let project = opt_str(args, "project");
-            let source_agent = opt_str(args, "source_agent");
-            let include_subagents = opt_bool(args, "include_subagents", false)?;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let session_ids = opt_str_vec(args, "session_ids")?;
+            let q = ListSessionsQuery {
+                project: opt_str(args, "project"),
+                source_agent: opt_str(args, "source_agent"),
+                session_ids: (!session_ids.is_empty()).then_some(session_ids),
+                date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
+                date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
+                include_subagents: opt_bool(args, "include_subagents", false)?,
+                offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
+            };
 
-            let sessions = storage.list_recent_sessions(
-                project.as_deref(),
-                source_agent.as_deref(),
-                include_subagents,
-                limit,
-            )?;
+            let sessions = storage.list_sessions(&q)?;
             if cfg.usage_metrics {
                 let caller = caller_agent_name();
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -787,91 +674,43 @@ fn execute_tool(
                 Ok((String::new(), payload))
             }
         }
-        TOOL_REMEMBER => {
+        TOOL_QUERY_SQL => {
             let t0 = Instant::now();
-            let kind = opt_str(args, "kind")
-                .ok_or_else(|| anyhow!("missing required string argument 'kind'"))?
-                .parse::<CuratedMemoryKind>()?;
-            let title = opt_str(args, "title")
-                .ok_or_else(|| anyhow!("missing required string argument 'title'"))?;
-            let summary = opt_str(args, "summary")
-                .ok_or_else(|| anyhow!("missing required string argument 'summary'"))?;
-            let tags = opt_str_vec(args, "tags")?;
-            let source_event_ids = opt_i64_vec(args, "source_event_ids")?;
-
-            let input = CuratedMemoryInput {
-                kind,
-                project_path: opt_str(args, "project_path"),
-                topic_key: opt_str(args, "topic_key"),
-                title,
-                summary,
-                details: opt_str(args, "details"),
-                tags,
-                source_session_id: opt_str(args, "source_session_id"),
-                source_event_ids,
+            let sql = args
+                .get("sql")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required string argument 'sql'"))?;
+            let opts = SqlQueryOptions {
+                max_rows: args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize,
+                timeout_ms: args
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2_000),
+                ..Default::default()
             };
-            let result = storage.remember_memory(&input)?;
+            let result = storage.query_sql(sql, &opts)?;
             if cfg.usage_metrics {
                 let caller = caller_agent_name();
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_other_usage(&caller, TOOL_REMEMBER, 1, elapsed_ms);
+                let _ = storage.record_other_usage(
+                    &caller,
+                    TOOL_QUERY_SQL,
+                    result.row_count,
+                    elapsed_ms,
+                );
             }
             if render_compact {
-                Ok((format_remember_compact(&result, &sync_status), Value::Null))
+                Ok((format_sql_compact(&result, &sync_status), Value::Null))
             } else {
-                Ok((
-                    String::new(),
-                    json!({
-                        "memory": result,
-                        "sync": sync_status,
-                    }),
-                ))
-            }
-        }
-        TOOL_RECALL => {
-            let t0 = Instant::now();
-            let kind = opt_str(args, "kind")
-                .map(|s| s.parse::<CuratedMemoryKind>())
-                .transpose()?;
-            let status = opt_str(args, "status")
-                .map(|s| s.parse::<CuratedMemoryStatus>())
-                .transpose()?;
-            let list_topics = opt_bool(args, "list_topics", false)?;
-            let include_details = opt_bool(args, "include_details", false)?;
-            let include_global = opt_bool(args, "include_global", true)?;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-
-            let q = RecallQuery {
-                query: opt_str(args, "query"),
-                kind,
-                project_path: opt_str(args, "project_path"),
-                include_global,
-                topic_key: opt_str(args, "topic_key"),
-                status,
-                list_topics,
-                record_recall: !list_topics,
-                limit,
-            };
-            let records = storage.recall_memories(&q)?;
-            if cfg.usage_metrics {
-                let caller = caller_agent_name();
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_other_usage(&caller, TOOL_RECALL, records.len(), elapsed_ms);
-            }
-            if render_compact {
-                Ok((
-                    format_recall_compact(&records, list_topics, include_details, &sync_status),
-                    Value::Null,
-                ))
-            } else {
-                Ok((
-                    String::new(),
-                    json!({
-                        "memories": records,
-                        "count": records.len(),
-                        "sync": sync_status,
-                    }),
-                ))
+                let payload = json!({
+                    "columns": result.columns,
+                    "rows": result.rows,
+                    "row_count": result.row_count,
+                    "truncated": result.truncated,
+                    "elapsed_ms": result.elapsed_ms,
+                    "sync": sync_status,
+                });
+                Ok((String::new(), payload))
             }
         }
         other => Err(anyhow!("unknown tool '{}'", other)),
@@ -958,23 +797,6 @@ fn opt_str_vec(args: &Value, key: &str) -> Result<Vec<String>> {
                 if !trimmed.is_empty() {
                     out.push(trimmed.to_string());
                 }
-            }
-            Ok(out)
-        }
-        Some(_) => Err(anyhow!("invalid array argument '{}'", key)),
-    }
-}
-
-fn opt_i64_vec(args: &Value, key: &str) -> Result<Vec<i64>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let n = item
-                    .as_i64()
-                    .ok_or_else(|| anyhow!("'{}' elements must be integers", key))?;
-                out.push(n);
             }
             Ok(out)
         }

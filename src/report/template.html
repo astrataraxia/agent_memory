@@ -302,33 +302,6 @@
     font-family: inherit;
   }
   .chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-  /* Curated cards */
-  .curated-list { display: flex; flex-direction: column; gap: 10px; }
-  .curated-item {
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
-    background: var(--surface);
-  }
-  .curated-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 8px;
-  }
-  .curated-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
-  .curated-body {
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-size: 13px;
-    background: var(--surface-2);
-    padding: 10px 12px;
-    border-radius: 8px;
-    max-height: 220px;
-    overflow-y: auto;
-  }
   .toast {
     position: fixed;
     right: 20px;
@@ -369,8 +342,6 @@
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="overview" type="button">Overview</button>
     <button class="tab" data-tab="usage" type="button">Usage &amp; Search <span class="count" id="cnt-usage">0</span></button>
-    <button class="tab" data-tab="curated" type="button">Curated Memory <span class="count" id="cnt-curated">0</span></button>
-    <button class="tab" data-tab="knowledge" type="button">Knowledge <span class="count" id="cnt-knowledge">0</span></button>
     <button class="tab" data-tab="sessions" type="button">Sessions <span class="count" id="cnt-sessions">0</span></button>
   </nav>
 
@@ -387,15 +358,9 @@
       <div class="chart-wrap" id="daily-chart"></div>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <h2>Event Breakdown (Role &times; Type)</h2>
-        <div id="event-breakdown"></div>
-      </div>
-      <div class="card">
-        <h2>Curation Distribution</h2>
-        <div id="curation-breakdown"></div>
-      </div>
+    <div class="card">
+      <h2>Event Breakdown (Role &times; Type)</h2>
+      <div id="event-breakdown"></div>
     </div>
 
     <div class="card" style="margin-top:16px">
@@ -431,37 +396,6 @@
     <div class="card" style="margin-top:16px">
       <h2>Recent Usage Timeline</h2>
       <div class="table-wrap" id="recent-usage-table"></div>
-    </div>
-  </section>
-
-  <!-- CURATED -->
-  <section class="panel" id="panel-curated">
-    <div class="card">
-      <div class="controls">
-        <div class="chip-group" id="curated-chips"></div>
-        <input class="input" id="curated-search" type="search" placeholder="Filter curated text, session, project..." />
-        <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px">
-          Min conf:
-          <input id="curated-conf" type="range" min="0" max="100" value="0" />
-          <span class="mono" id="curated-conf-val">0%</span>
-        </label>
-      </div>
-      <div class="curated-list" id="curated-list"></div>
-    </div>
-  </section>
-
-  <!-- KNOWLEDGE (curated_memories) -->
-  <section class="panel" id="panel-knowledge">
-    <div class="card">
-      <div class="controls">
-        <div class="chip-group" id="knowledge-chips"></div>
-        <input class="input" id="knowledge-search" type="search" placeholder="Filter title, summary, topic_key, tags, project..." />
-        <select id="knowledge-status">
-          <option value="active">Active only</option>
-          <option value="all">Active + Superseded</option>
-        </select>
-      </div>
-      <div class="curated-list" id="knowledge-list"></div>
     </div>
   </section>
 
@@ -564,18 +498,6 @@
       showToast(label || "Copied to clipboard");
     }
   }
-  function kindBadge(kind) {
-    const map = {
-      decision: "b-decision",
-      preference: "b-preference",
-      resolution: "b-resolution",
-      noise: "b-noise",
-      pattern: "b-decision",
-      troubleshooting: "b-resolution",
-      session_summary: "b-noise",
-    };
-    return el("span", { class: "badge " + (map[kind] || "b-noise"), text: kind });
-  }
   function renderBarList(container, items, colorVar) {
     container.innerHTML = "";
     if (!items.length) {
@@ -605,9 +527,6 @@
   $("meta-db").title = DATA.stats.db_path;
 
   // KPIs
-  const curCounts = DATA.curation_counts || {};
-  const highSignal = (curCounts.decision || 0) + (curCounts.preference || 0) + (curCounts.resolution || 0);
-  const totalCurated = highSignal + (curCounts.noise || 0);
   const u = DATA.usage;
   const kpis = [
     {
@@ -619,11 +538,6 @@
       label: "Indexed Events",
       value: fmtNum(DATA.stats.event_count),
       sub: fmtBytes(DATA.stats.db_size_bytes) + " on disk",
-    },
-    {
-      label: "Curated High-Signal",
-      value: fmtNum(highSignal),
-      sub: fmtNum(totalCurated) + " classified / " + fmtNum(DATA.uncurated_messages) + " pending",
     },
     {
       label: "Usage Calls (" + DATA.since + ")",
@@ -651,8 +565,6 @@
   }
 
   $("cnt-usage").textContent = fmtNum(u.total_calls);
-  $("cnt-curated").textContent = fmtNum(DATA.curated_items.length);
-  $("cnt-knowledge").textContent = fmtNum((DATA.curated_memories || []).filter((m) => m.status === "active").length);
   $("cnt-sessions").textContent = fmtNum(DATA.sessions.length);
 
   // Tabs
@@ -695,7 +607,7 @@
     box.appendChild(chart);
   })();
 
-  // Event breakdown & Curation breakdown
+  // Event breakdown
   renderBarList(
     $("event-breakdown"),
     (DATA.event_breakdown || []).map((r) => ({
@@ -704,13 +616,6 @@
       display: fmtNum(r.count) + " (" + fmtBytes(r.total_bytes) + ")",
     }))
   );
-  renderBarList($("curation-breakdown"), [
-    { label: "decision", value: curCounts.decision || 0, color: "var(--accent)" },
-    { label: "preference", value: curCounts.preference || 0, color: "var(--purple)" },
-    { label: "resolution", value: curCounts.resolution || 0, color: "var(--green)" },
-    { label: "noise", value: curCounts.noise || 0, color: "var(--muted)" },
-    { label: "uncurated_msg", value: DATA.uncurated_messages || 0, color: "var(--amber)" },
-  ]);
 
   // Projects table
   (function renderProjects() {
@@ -725,14 +630,12 @@
         el("th", { text: "Project" }),
         el("th", { class: "num", text: "Sessions" }),
         el("th", { class: "num", text: "Events" }),
-        el("th", { class: "num", text: "Curated" }),
         el("th", { text: "Last Updated" }),
       ])),
       el("tbody", null, rows.map((p) => el("tr", null, [
         el("td", { class: "mono", text: p.project_path }),
         el("td", { class: "num", text: fmtNum(p.sessions) }),
         el("td", { class: "num", text: fmtNum(p.events) }),
-        el("td", { class: "num", text: fmtNum(p.curated) }),
         el("td", { class: "mono muted", text: shortTs(p.last_updated) }),
       ]))),
     ]);
@@ -833,163 +736,6 @@
     ]));
   })();
 
-  // Curated tab with interactive filtering
-  let activeKind = "high_signal";
-  const chipDefs = [
-    { key: "high_signal", label: "High-Signal (" + fmtNum(highSignal) + ")" },
-    { key: "all", label: "All (" + fmtNum(DATA.curated_items.length) + ")" },
-    { key: "decision", label: "decision (" + fmtNum(curCounts.decision || 0) + ")" },
-    { key: "preference", label: "preference (" + fmtNum(curCounts.preference || 0) + ")" },
-    { key: "resolution", label: "resolution (" + fmtNum(curCounts.resolution || 0) + ")" },
-    { key: "noise", label: "noise (" + fmtNum(curCounts.noise || 0) + ")" },
-  ];
-  const chipBox = $("curated-chips");
-  chipDefs.forEach((c) => {
-    const btn = el("button", {
-      class: "chip" + (c.key === activeKind ? " active" : ""),
-      type: "button",
-      text: c.label,
-      onclick: () => {
-        activeKind = c.key;
-        chipBox.querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
-        btn.classList.add("active");
-        renderCurated();
-      },
-    });
-    chipBox.appendChild(btn);
-  });
-  $("curated-search").addEventListener("input", renderCurated);
-  $("curated-conf").addEventListener("input", () => {
-    $("curated-conf-val").textContent = $("curated-conf").value + "%";
-    renderCurated();
-  });
-
-  function renderCurated() {
-    const list = $("curated-list");
-    list.innerHTML = "";
-    const q = $("curated-search").value.trim().toLowerCase();
-    const minConf = Number($("curated-conf").value) / 100;
-    const items = (DATA.curated_items || []).filter((it) => {
-      if (activeKind === "high_signal" && it.kind === "noise") return false;
-      if (activeKind !== "all" && activeKind !== "high_signal" && it.kind !== activeKind) return false;
-      if (it.confidence < minConf) return false;
-      if (q) {
-        const hay = [it.content, it.session_title, it.project_path, it.session_id, it.kind, it.role]
-          .filter(Boolean).join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-    if (!items.length) {
-      list.appendChild(el("div", { class: "empty", text: "No curated items match the current filter." }));
-      return;
-    }
-    for (const it of items) {
-      const cmd = "agent-memory context " + it.event_id;
-      list.appendChild(el("div", { class: "curated-item" }, [
-        el("div", { class: "curated-head" }, [
-          el("div", { class: "curated-meta" }, [
-            kindBadge(it.kind),
-            el("span", { class: "mono", text: "#" + it.event_id }),
-            el("span", { text: "conf " + fmtPct(it.confidence) + " · save " + fmtPct(it.worth_saving_prob) }),
-            el("span", { text: it.role }),
-            el("span", { class: "mono", text: shortTs(it.timestamp) }),
-            it.project_path ? el("span", { class: "mono", text: shortPath(it.project_path), title: it.project_path }) : null,
-            it.session_title ? el("span", { text: "· " + it.session_title }) : null,
-          ]),
-          el("button", {
-            class: "btn btn-sm mono",
-            type: "button",
-            text: "Copy context cmd",
-            title: cmd,
-            onclick: () => copyText(cmd, "Copied: " + cmd),
-          }),
-        ]),
-        el("div", { class: "curated-body", text: it.content }),
-      ]));
-    }
-  }
-  renderCurated();
-
-  // Knowledge (curated_memories) tab
-  let activeKnowKind = "all";
-  const knowCounts = DATA.curated_memory_counts || {};
-  const knowAllCount = (DATA.curated_memories || []).filter((m) => m.status === "active").length;
-  const knowChipDefs = [
-    { key: "all", label: "All Active (" + fmtNum(knowAllCount) + ")" },
-    { key: "pattern", label: "pattern (" + fmtNum(knowCounts.pattern || 0) + ")" },
-    { key: "troubleshooting", label: "troubleshooting (" + fmtNum(knowCounts.troubleshooting || 0) + ")" },
-    { key: "preference", label: "preference (" + fmtNum(knowCounts.preference || 0) + ")" },
-    { key: "session_summary", label: "session_summary (" + fmtNum(knowCounts.session_summary || 0) + ")" },
-  ];
-  const knowChipBox = $("knowledge-chips");
-  knowChipDefs.forEach((c) => {
-    const btn = el("button", {
-      class: "chip" + (c.key === activeKnowKind ? " active" : ""),
-      type: "button",
-      text: c.label,
-      onclick: () => {
-        activeKnowKind = c.key;
-        knowChipBox.querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
-        btn.classList.add("active");
-        renderKnowledge();
-      },
-    });
-    knowChipBox.appendChild(btn);
-  });
-  $("knowledge-search").addEventListener("input", renderKnowledge);
-  $("knowledge-status").addEventListener("change", renderKnowledge);
-
-  function renderKnowledge() {
-    const list = $("knowledge-list");
-    list.innerHTML = "";
-    const q = $("knowledge-search").value.trim().toLowerCase();
-    const st = $("knowledge-status").value;
-    const items = (DATA.curated_memories || []).filter((m) => {
-      if (st === "active" && m.status !== "active") return false;
-      if (activeKnowKind !== "all" && m.kind !== activeKnowKind) return false;
-      if (q) {
-        const hay = [m.title, m.summary, m.details, m.topic_key, m.project_path, (m.tags || []).join(" "), m.kind]
-          .filter(Boolean).join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-    if (!items.length) {
-      list.appendChild(el("div", { class: "empty", text: "No distilled memories match the current filter." }));
-      return;
-    }
-    for (const m of items) {
-      const cmd = m.topic_key ? ("agent-memory recall --topic-key " + m.topic_key) : ("agent-memory recall --kind " + m.kind);
-      const bodyParts = [m.title + "\n\n" + m.summary];
-      if (m.details) bodyParts.push("\n\ndetails: " + m.details);
-      if (m.tags && m.tags.length) bodyParts.push("\ntags: " + m.tags.join(", "));
-      if (m.source_event_ids && m.source_event_ids.length) bodyParts.push("\nrefs: events=" + JSON.stringify(m.source_event_ids));
-      list.appendChild(el("div", { class: "curated-item" }, [
-        el("div", { class: "curated-head" }, [
-          el("div", { class: "curated-meta" }, [
-            kindBadge(m.kind),
-            el("span", { class: "mono", text: "#" + m.id }),
-            m.status !== "active" ? el("span", { class: "badge b-noise", text: m.status }) : null,
-            m.topic_key ? el("span", { class: "mono", text: "key=" + m.topic_key }) : null,
-            el("span", { class: "mono", text: m.project_path ? shortPath(m.project_path) : "global", title: m.project_path || "global" }),
-            el("span", { text: "recalls=" + fmtNum(m.recall_count) }),
-            el("span", { class: "mono", text: shortTs(m.updated_at) }),
-          ]),
-          el("button", {
-            class: "btn btn-sm mono",
-            type: "button",
-            text: "Copy recall cmd",
-            title: cmd,
-            onclick: () => copyText(cmd, "Copied: " + cmd),
-          }),
-        ]),
-        el("div", { class: "curated-body", text: bodyParts.join("") }),
-      ]));
-    }
-  }
-  renderKnowledge();
-
   // Sessions tab with interactive filtering
   const projectSet = Array.from(new Set((DATA.sessions || []).map((s) => s.project_path || "(unassigned)"))).sort();
   const projSelect = $("session-project-filter");
@@ -1023,7 +769,6 @@
         el("th", { text: "Project" }),
         el("th", { text: "Agent" }),
         el("th", { class: "num", text: "Events" }),
-        el("th", { class: "num", text: "Curated" }),
         el("th", { class: "num", text: "Subagents" }),
         el("th", { text: "Updated" }),
         el("th", { text: "Actions" }),
@@ -1038,7 +783,6 @@
           el("td", { class: "mono muted", text: shortPath(s.project_path), title: s.project_path || "" }),
           el("td", { text: s.source_agent }),
           el("td", { class: "num", text: fmtNum(s.event_count) }),
-          el("td", { class: "num", text: fmtNum(s.curated_count) }),
           el("td", { class: "num", text: fmtNum(s.subagent_count) }),
           el("td", { class: "mono muted", text: shortTs(s.updated_at) }),
           el("td", null, el("button", {

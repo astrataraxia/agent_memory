@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MAX_TOOL_RESULT_BYTES: usize = 16 * 1024;
 pub const DEFAULT_LAZY_SYNC_BUDGET_MS: u64 = 1500;
-pub const DEFAULT_AUTO_CURATE_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct FileConfig {
@@ -18,9 +17,6 @@ struct FileConfig {
     lazy_sync_budget_ms: Option<u64>,
     redact_secrets: Option<bool>,
     usage_metrics: Option<bool>,
-    auto_curate: Option<bool>,
-    auto_curate_limit: Option<usize>,
-    curation_model_dir: Option<PathBuf>,
     exclude_sessions: Option<Vec<String>>,
 }
 
@@ -33,9 +29,6 @@ pub struct Config {
     pub lazy_sync_budget_ms: u64,
     pub redact_secrets: bool,
     pub usage_metrics: bool,
-    pub auto_curate: bool,
-    pub auto_curate_limit: usize,
-    pub curation_model_dir: Option<PathBuf>,
     pub exclude_sessions: HashSet<String>,
 }
 
@@ -124,21 +117,6 @@ impl Config {
             .or(file_cfg.usage_metrics)
             .unwrap_or(true);
 
-        let auto_curate = get_env("AGENT_MEMORY_AUTO_CURATE")
-            .and_then(|v| parse_env_bool(&v))
-            .or(file_cfg.auto_curate)
-            .unwrap_or(true);
-
-        let auto_curate_limit = get_env("AGENT_MEMORY_AUTO_CURATE_LIMIT")
-            .and_then(|v| v.parse::<usize>().ok())
-            .or(file_cfg.auto_curate_limit)
-            .unwrap_or(DEFAULT_AUTO_CURATE_LIMIT);
-
-        let curation_model_dir = get_env("AGENT_MEMORY_CURATION_MODEL_DIR")
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .or(file_cfg.curation_model_dir);
-
         let exclude_sessions = file_cfg
             .exclude_sessions
             .unwrap_or_default()
@@ -153,9 +131,6 @@ impl Config {
             lazy_sync_budget_ms,
             redact_secrets,
             usage_metrics,
-            auto_curate,
-            auto_curate_limit,
-            curation_model_dir,
             exclude_sessions,
         })
     }
@@ -174,9 +149,6 @@ impl Config {
             lazy_sync_budget_ms: DEFAULT_LAZY_SYNC_BUDGET_MS,
             redact_secrets: true,
             usage_metrics: true,
-            auto_curate: false,
-            auto_curate_limit: DEFAULT_AUTO_CURATE_LIMIT,
-            curation_model_dir: None,
             exclude_sessions: HashSet::new(),
         }
     }
@@ -388,64 +360,19 @@ exclude_sessions = ["s1"]
         ]);
         let c2 = Config::load_with_env(None, None, |k| env_override.get(k).cloned()).unwrap();
         assert!(c2.usage_metrics);
-    }
 
-    #[test]
-    fn auto_curate_options_respect_toml_and_env_override() {
-        use std::collections::HashMap;
-
-        let mut f = NamedTempFile::new().unwrap();
-        writeln!(
-            f,
-            r#"
-auto_curate = false
-auto_curate_limit = 25
-curation_model_dir = "/tmp/custom-curation-model"
-"#
-        )
-        .unwrap();
-        let cfg_path = f.path().to_string_lossy().into_owned();
-
-        let env_file: HashMap<&str, String> =
-            HashMap::from([("AGENT_MEMORY_CONFIG", cfg_path.clone())]);
-        let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
-        assert!(!c1.auto_curate);
-        assert_eq!(c1.auto_curate_limit, 25);
-        assert_eq!(
-            c1.curation_model_dir,
-            Some(PathBuf::from("/tmp/custom-curation-model"))
-        );
-
-        let env_override: HashMap<&str, String> = HashMap::from([
-            ("AGENT_MEMORY_CONFIG", cfg_path),
-            ("AGENT_MEMORY_AUTO_CURATE", "true".into()),
-            ("AGENT_MEMORY_AUTO_CURATE_LIMIT", "12".into()),
-            (
-                "AGENT_MEMORY_CURATION_MODEL_DIR",
-                "/tmp/env-curation-model".into(),
-            ),
-        ]);
-        let c2 = Config::load_with_env(None, None, |k| env_override.get(k).cloned()).unwrap();
-        assert!(c2.auto_curate);
-        assert_eq!(c2.auto_curate_limit, 12);
-        assert_eq!(
-            c2.curation_model_dir,
-            Some(PathBuf::from("/tmp/env-curation-model"))
-        );
-
-        // Invalid or empty env bool values must fall back to file config (not silently become true)
         for bogus in ["", "   ", "typo", "maybe"] {
             let env_bogus: HashMap<&str, String> = HashMap::from([
                 (
                     "AGENT_MEMORY_CONFIG",
                     f.path().to_string_lossy().into_owned(),
                 ),
-                ("AGENT_MEMORY_AUTO_CURATE", bogus.into()),
+                ("AGENT_MEMORY_USAGE_METRICS", bogus.into()),
             ]);
             let c_fallback =
                 Config::load_with_env(None, None, |k| env_bogus.get(k).cloned()).unwrap();
             assert!(
-                !c_fallback.auto_curate,
+                !c_fallback.usage_metrics,
                 "bogus env '{}' must fall back to file's false",
                 bogus
             );

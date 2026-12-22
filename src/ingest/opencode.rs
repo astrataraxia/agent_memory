@@ -18,6 +18,7 @@ const SELF_MEMORY_TOOLS: &[&str] = &[
     "get_session_context",
     "get_event_detail",
     "list_recent_sessions",
+    "query_sql",
     "remember",
     "recall",
 ];
@@ -332,26 +333,7 @@ fn parse_session(
         let msg_type = msg.msg_type.to_ascii_lowercase();
         let timestamp = format_unix_ms(message_ts.max(msg.time_updated));
 
-        let mut thinking_parts: Vec<String> = Vec::new();
-        for part in &parts {
-            if part.kind.eq_ignore_ascii_case("reasoning") {
-                if let Ok(pd) = serde_json::from_str::<Value>(&part.data) {
-                    if let Some(text) = extract_text_content(&pd) {
-                        let norm = normalize_newlines(&text);
-                        if !norm.trim().is_empty() {
-                            thinking_parts.push(norm);
-                        }
-                    }
-                }
-            }
-        }
-        let thinking = if thinking_parts.is_empty() {
-            None
-        } else {
-            let joined = thinking_parts.join("\n\n");
-            Some(maybe_redact(&joined, cfg.redact_secrets))
-        };
-        let mut message_metadata = build_metadata_json(&data, thinking.as_deref());
+        let mut message_metadata = build_metadata_json(&data);
         let seq_base = msg.seq.saturating_mul(1000);
 
         if msg_type == "user" || msg_type == "system" {
@@ -420,11 +402,48 @@ fn parse_session(
         }
 
         let has_text_parts = parts.iter().any(|p| p.kind.eq_ignore_ascii_case("text"));
+        let has_non_reasoning_parts = parts
+            .iter()
+            .any(|p| p.kind.eq_ignore_ascii_case("text") || p.kind.eq_ignore_ascii_case("tool"));
         for part in &parts {
             let Ok(pd) = serde_json::from_str::<Value>(&part.data) else {
                 continue;
             };
             if part.kind.eq_ignore_ascii_case("reasoning") {
+                let Some(raw) = extract_text_content(&pd) else {
+                    continue;
+                };
+                let norm = normalize_newlines(&raw);
+                if norm.trim().is_empty() {
+                    continue;
+                }
+                let no_b64 = strip_base64_noise(&norm);
+                let cleaned = maybe_redact(&no_b64, cfg.redact_secrets);
+                let seq = seq_base.saturating_add(part.ordinal.saturating_mul(2));
+                let thinking_metadata = if !has_non_reasoning_parts {
+                    message_metadata.take()
+                } else {
+                    None
+                };
+                events.push(EventInput {
+                    session_id: session.id.clone(),
+                    external_id: format!(
+                        "opencode:{}:{}:thinking:{}",
+                        session.id, msg.id, part.ordinal
+                    ),
+                    seq,
+                    timestamp: timestamp.clone(),
+                    role: Role::Assistant,
+                    event_type: EventType::Thinking,
+                    tool_name: None,
+                    content_size: cleaned.len() as i64,
+                    content: cleaned,
+                    truncated: false,
+                    source_file: Some(source_location(db_path, &msg.id, part.ordinal, "thinking")),
+                    source_line: Some(part.ordinal),
+                    source_byte_offset: None,
+                    metadata_json: thinking_metadata,
+                });
                 continue;
             }
             if part.kind.eq_ignore_ascii_case("text") {
@@ -493,10 +512,7 @@ fn parse_session(
             if let Some(raw_result) = extract_tool_result(&state) {
                 let norm = normalize_newlines(&raw_result);
                 let no_b64 = strip_base64_noise(&norm);
-                if no_b64.trim().is_empty()
-                    || is_trivial_ui_result(&no_b64)
-                    || is_self_memory_result(&no_b64)
-                {
+                if no_b64.trim().is_empty() || is_self_memory_result(&no_b64) {
                     continue;
                 }
                 let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
@@ -693,7 +709,7 @@ fn extract_model(data: &Value) -> Option<String> {
     Some(id.to_string())
 }
 
-fn build_metadata_json(data: &Value, thinking: Option<&str>) -> Option<String> {
+fn build_metadata_json(data: &Value) -> Option<String> {
     let mut map = Map::new();
     if let Some(model) = extract_model(data) {
         map.insert("model".into(), json!(model));
@@ -733,9 +749,6 @@ fn build_metadata_json(data: &Value, thinking: Option<&str>) -> Option<String> {
                 map.insert("cache_write_tokens".into(), json!(v));
             }
         }
-    }
-    if let Some(thinking) = thinking.map(str::trim).filter(|t| !t.is_empty()) {
-        map.insert("thinking".into(), json!(thinking));
     }
     if map.is_empty() {
         None
@@ -808,12 +821,9 @@ fn is_self_memory_result(stripped: &str) -> bool {
                 && trimmed.contains("\"truncated_in_db\""))
             || (trimmed.contains("\"budget_reached\"")
                 && trimmed.contains("\"sync\"")
-                && (trimmed.contains("\"hits\"") || trimmed.contains("\"sessions\""))))
-}
-
-fn is_trivial_ui_result(stripped: &str) -> bool {
-    let t = stripped.trim();
-    t.is_empty() || t == "OK"
+                && (trimmed.contains("\"hits\"")
+                    || trimmed.contains("\"sessions\"")
+                    || (trimmed.contains("\"columns\"") && trimmed.contains("\"row_count\"")))))
 }
 
 fn derive_session_title(user_text: &str) -> String {
@@ -882,7 +892,7 @@ pub fn read_raw_content_at_source(source_file: &str, redact: bool) -> Option<Str
             let value: Value = serde_json::from_str(&data?).ok()?;
             extract_text_content(&value)?
         }
-        "text" | "tool_call" | "tool_result" => {
+        "text" | "thinking" | "tool_call" | "tool_result" => {
             let data: Option<String> = conn
                 .query_row(
                     "SELECT data FROM session_part
@@ -895,7 +905,7 @@ pub fn read_raw_content_at_source(source_file: &str, redact: bool) -> Option<Str
                 .flatten();
             let value: Value = serde_json::from_str(&data?).ok()?;
             match kind {
-                "text" => extract_text_content(&value)?,
+                "text" | "thinking" => extract_text_content(&value)?,
                 "tool_call" => {
                     let name = value.get("name").and_then(Value::as_str)?;
                     let input = value

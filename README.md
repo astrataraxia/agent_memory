@@ -1,64 +1,33 @@
 # agent-memory
 
-Local raw event log memory for AI coding agents, backed by Rust and SQLite FTS5. Compiles to a single binary for Linux and Windows with no external database or runtime dependencies.
+Local-first, lossless raw event log memory for AI coding agents, backed by Rust, SQLite FTS5, and read-only SQL. Compiles to a single zero-ML binary for Linux and Windows with no external database or runtime dependencies.
+
+Built on the closed-loop raw-log philosophy described in *The bitter lesson for agent memory* (Hatchery): keep raw logs verbatim and defer filtering, aggregation, and reasoning to query time instead of pre-classifying or summarizing at ingest.
 
 ## Design choices
 
-- **Single binary**: Bundles SQLite and FTS5 statically via `rusqlite`, uses synchronous I/O, and caps the SQLite page cache at 16 MB.
-- **Native Korean and code search**: Uses external-content FTS5 (`content='events'`, `tokenize='trigram'`) to avoid storing text twice and match Korean stems across particles. A hybrid query path routes 1-character and 2-character tokens through escaped `LIKE` intersected with trigram matches.
-- **Multi-agent lossless conversation logs**: Ingests Antigravity JSONL transcripts and OpenCode V2 SQLite sessions (`session_v2`, `session_message`, `session_part`). Stores `user`, `assistant`, `tool_call`, and `tool_result` events verbatim. Truncates `tool_result` entries larger than 16 KB with UTF-8 safe head and tail slices (8 KB each) while keeping a source pointer for `get_event_detail(full=true)` reads from the original transcript or OpenCode database.
-- **Noise filtering and secret redaction**: Drops Antigravity UI-only tool chatter (`update_focus`, `update_steps`) plus self-memory MCP calls/results, and keeps `thinking`/reasoning inside `metadata_json` outside the search index. Masks common secret formats (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, PEM private keys) before writing to SQLite.
+- **Single binary**: Bundles SQLite and FTS5 statically via `rusqlite` (`bundled`, `hooks`), uses synchronous I/O, and caps the SQLite page cache at 16 MB.
+- **Native Korean and code search**: Uses external-content FTS5 (`content='events'`, `tokenize='trigram'`) to avoid storing text twice and match Korean stems across particles. A hybrid query path routes 1-character and 2-character tokens through escaped `LIKE` intersected with trigram matches, with quoted phrases, `-term` negation, and OR fallback.
+- **Lossless multi-agent event logs**: Ingests Antigravity JSONL transcripts and OpenCode V2 SQLite sessions (`session_v2`, `session_message`, `session_part`). Stores `message`, `thinking`, `tool_call`, and `tool_result` events verbatim — including UI tool calls (`update_focus`, `update_steps`) and `"OK"` results. Truncates `tool_result` entries larger than 16 KB with UTF-8 safe head and tail slices (8 KB each) while keeping a source pointer for `get_event_detail(full=true)` reads from the original transcript or OpenCode database.
+- **Read-only SQL exploration (`query_sql` / `sql`)**: Lets agents run single read-only `SELECT`, `WITH`, or `EXPLAIN SELECT` queries directly over `sessions`, `events`, `events_fts`, and `usage_log`. Enforces an isolated `SQLITE_OPEN_READ_ONLY` connection on file DBs, `PRAGMA query_only = ON`, lexer validation rejecting writes/DDL/PRAGMAs/multi-statements, `stmt.readonly()`, query length cap (8,192 chars), row cap (`max_rows <= 500`), cell clipping, and `progress_handler` execution timeout (`50..=10000 ms`).
+- **Safety guardrails**: Masks common secret formats (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, PEM private keys) before writing to SQLite and filters self-memory MCP calls/results to prevent recursive log pollution.
 - **Subagent session linking**: Classifies spawned subagent logs/sessions under `session_kind = "subagent"` with their `parent_session_id`. Subagent entries stay searchable by default and stay hidden from default session listings unless requested.
-- **Incremental sync**: Tracks `(byte_offset, line_number, mtime, size)` per transcript file for O(1) skips, and per-session fingerprints for store-backed sources such as OpenCode so mutable parts/text updates are re-indexed. MCP startup runs a one-shot background catch-up sync serialized against per-call lazy syncs capped at 1500 ms.
-- **Curated memory layer**: Provides `remember` and `recall` (MCP tools & CLI) to store distilled `pattern`, `troubleshooting`, `preference`, and `session_summary` entries with `topic_key` supersede history and links back to `source_event_ids`.
-- **Optional local ONNX curation**: Behind `--features decision`, classifies conversation messages locally with an INT8 ONNX model (`model_int8.onnx` + `tokenizer.json`) to boost decisions/preferences/resolutions and down-rank noise, with silent no-op fallback when the model is not installed.
+- **Incremental sync**: Tracks `(byte_offset, line_number, mtime, size)` per transcript file for O(1) skips, and per-session fingerprints for store-backed sources such as OpenCode so mutable updates are re-indexed. MCP startup runs a one-shot background catch-up sync serialized against per-call lazy syncs capped at 1,500 ms.
 
 ## Build
 
 On Linux:
 
 ```bash
-# Default zero-dependency single binary
-cargo build --release
-
-# Optional local ONNX INT8 decision/curation support
-cargo build --release --features decision
-
+cargo build --release --locked
 cp target/release/agent-memory ~/.local/bin/agent-memory
-```
-
-On Windows:
-
-```powershell
-cargo build --release
-```
-
-### Optional: Local ONNX curation model (`--features decision`)
-
-The default binary (`cargo build --release`) requires **no ML model** — FTS5 search, `remember`/`recall`, HTML reports, and the MCP server all work out of the box.
-
-If you build with `--features decision`, download the pre-built INT8 ONNX model (`curation-mmbert-int8.tar.gz`, 230 MB compressed / 328 MB unpacked) from the [`models-v1` release](https://github.com/astrataraxia/agent_memory/releases/tag/models-v1):
-
-On Linux:
-
-```bash
-mkdir -p ~/.local/share/agent-memory/models/curation
-curl -fL https://github.com/astrataraxia/agent_memory/releases/download/models-v1/curation-mmbert-int8.tar.gz \
-  | tar -xz -C ~/.local/share/agent-memory/models/curation
 ```
 
 On Windows (PowerShell):
 
 ```powershell
-$dir = "$env:LOCALAPPDATA\agent-memory\models\curation"
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-curl.exe -fL https://github.com/astrataraxia/agent_memory/releases/download/models-v1/curation-mmbert-int8.tar.gz -o "$env:TEMP\curation-mmbert-int8.tar.gz"
-tar -xzf "$env:TEMP\curation-mmbert-int8.tar.gz" -C $dir
+cargo build --release --locked
 ```
-
-`agent-memory` looks for `model_int8.onnx` and `tokenizer.json` in the default paths above (or a custom directory via `curation_model_dir` in `config.toml` / `--model-dir <path>`). Checksums are published in `SHA256SUMS` alongside the release asset.
-
-If the model files are not present, background `auto_curate` silently skips without error. To train and export your own INT8 ONNX model, see [notebooks/mmbert_curation_train_onnx.ipynb](notebooks/mmbert_curation_train_onnx.ipynb) and [docs/decision-architecture.md](docs/decision-architecture.md).
 
 ## CLI usage
 
@@ -66,55 +35,38 @@ If the model files are not present, background `auto_curate` silently skips with
 # Sync local Antigravity transcripts + OpenCode V2 sessions (--force clears synced rows and vacuums, keeping exclusions)
 agent-memory sync
 agent-memory sync --force
-agent-memory search "OpenCode" --agent opencode
-agent-memory sessions --agent opencode --include-subagents
 
-# Inspect database size and indexed counts
-agent-memory stats
-
-# Merge FTS5 index segments and vacuum freed pages
-agent-memory compact
-
-# Search across Korean, English, code identifiers, and 1-2 char tokens
+# Search across Korean, English, code identifiers, 1-2 char tokens, and thinking events
 agent-memory search "SQLite 락"
 agent-memory search "trigram" --role assistant --limit 5 --recent
+agent-memory search "설계" --type thinking --limit 5
+agent-memory search "OpenCode" --agent opencode --from 2026-12-01 --to 2026-12-22
+agent-memory search "bug" --session-id sess-a --session-id sess-b --offset 0 --limit 10
 agent-memory search "버그" --no-subagents
-agent-memory search "SQLite" --curated-only
-agent-memory search "아키텍처" --kind decision
 
-# Local usage metrics & implicit follow-up MRR
-agent-memory usage --since 7d
-
-# Generate a self-contained single-file HTML report (usage, curation, sessions, storage)
-agent-memory report --out report.html --since 30d
-
-# Curate conversation messages locally with ONNX INT8 (requires --features decision)
-agent-memory curate --limit 200
-agent-memory curate --text "앞으로 Python 패키지는 uv로 통일해줘."
+# Run a single read-only SQL query over the raw event log database
+agent-memory sql "SELECT event_type, COUNT(*) AS cnt FROM events GROUP BY event_type"
+agent-memory sql "SELECT COUNT(DISTINCT session_id) FROM events WHERE content LIKE '%WAL%'" --max-rows 50
 
 # Read surrounding conversation context or full event detail
 agent-memory context 42 --before 3 --after 3
 agent-memory detail 42 --full
 
-# List recent user sessions (add --include-subagents to include linked subagent sessions)
+# List recent user sessions (supports --from, --to, --session-id, --offset, --include-subagents)
 agent-memory sessions --limit 10
-agent-memory sessions --include-subagents --limit 15
+agent-memory sessions --agent opencode --include-subagents --limit 15
 
-# Delete a session and exclude it from future syncs
+# Local usage metrics, HTML report, stats, compaction, and deletion
+agent-memory usage --since 7d
+agent-memory report --out report.html --since 30d
+agent-memory stats
+agent-memory compact
 agent-memory delete-session <session_id> --exclude
-
-# Save and recall curated memories (pattern, troubleshooting, preference, session_summary)
-agent-memory remember --kind preference --title "Python package manager" --summary "Use uv for Python dependencies" --topic-key "python-pkg"
-agent-memory recall "uv" --kind preference
-agent-memory recall --list-topics
-
-# List sessions that do not yet have a session_summary
-agent-memory unsummarized --min-messages 10 --limit 20
 ```
 
 ## MCP configuration
 
-Exposes six tools (`search_memory`, `get_session_context`, `get_event_detail`, `list_recent_sessions`, `remember`, `recall`) over stdio JSON-RPC 2.0:
+Exposes five tools (`search_memory`, `get_session_context`, `get_event_detail`, `list_recent_sessions`, `query_sql`) over stdio JSON-RPC 2.0:
 
 ```json
 {
@@ -131,7 +83,7 @@ On Windows, point `"command"` to `agent-memory.exe`.
 
 ### OpenCode integration (V2)
 
-OpenCode V2 reads MCP servers from `mcp.servers` (not directly under `mcp`). Add this to global `~/.config/opencode/opencode.jsonc` or a project `opencode.jsonc`:
+OpenCode V2 reads MCP servers from `mcp.servers`:
 
 ```jsonc
 {
@@ -141,7 +93,6 @@ OpenCode V2 reads MCP servers from `mcp.servers` (not directly under `mcp`). Add
       "agent-memory": {
         "type": "local",
         "command": ["/usr/local/bin/agent-memory", "mcp"],
-        // Optional: expose the six tools directly instead of through Code Mode.
         "codemode": false
       }
     }
@@ -155,9 +106,7 @@ Or from the CLI:
 opencode mcp add agent-memory --global -- /usr/local/bin/agent-memory mcp
 ```
 
-OpenCode session data is stored in SQLite at `~/.local/share/opencode/opencode.db` (override with `OPENCODE_HOME`, `--opencode-home`, or `opencode_home` in `config.toml`). `agent-memory sync` ingests `session_v2` / `session_message` / `session_part` rows, including parent/subagent session links, reasoning metadata, tool calls, and tool results. Use `--agent opencode` with `search`/`sessions` (or `source_agent: "opencode"` in MCP tools) to filter OpenCode history.
-
-To make the agent-memory usage workflow available to OpenCode, install the skill into its global skills directory:
+OpenCode session data is stored in SQLite at `~/.local/share/opencode/opencode.db` (override with `OPENCODE_HOME`, `--opencode-home`, or `opencode_home` in `config.toml`). Install the skill into OpenCode's global skills directory:
 
 ```sh
 mkdir -p ~/.config/opencode/skills/agent-memory
@@ -170,7 +119,7 @@ Defaults require no setup:
 
 - **Database path**: `~/.local/share/agent-memory/memory.db` on Linux, `%LOCALAPPDATA%\agent-memory\memory.db` on Windows. Override with `AGENT_MEMORY_DB` or `--db <path>`.
 - **Antigravity home**: `~/.gemini/antigravity` by default. Override with `ANTIGRAVITY_HOME` or `--antigravity-home <path>`.
-- **OpenCode data directory**: `~/.local/share/opencode` on Linux (`%LOCALAPPDATA%\opencode` on Windows) by default, containing `opencode.db`. Override with `OPENCODE_HOME`, `--opencode-home <path>`, or `opencode_home` in TOML. A direct path to `opencode.db` is also accepted.
+- **OpenCode data directory**: `~/.local/share/opencode` on Linux (`%LOCALAPPDATA%\opencode` on Windows) by default, containing `opencode.db`. Override with `OPENCODE_HOME`, `--opencode-home <path>`, or `opencode_home` in TOML.
 - **Optional TOML config**: `~/.config/agent-memory/config.toml` on Linux, `%APPDATA%\agent-memory\config.toml` on Windows:
 
 ```toml
@@ -180,35 +129,28 @@ max_tool_result_bytes = 16384
 lazy_sync_budget_ms = 1500
 redact_secrets = true
 usage_metrics = true
-auto_curate = true
-auto_curate_limit = 50
-# curation_model_dir = "/path/to/models/curation"
 exclude_sessions = []
 ```
 
-## Testing
-
-Unit tests live inside `src/**/*.rs`, and functional test suites live under `tests/functional_*.rs`:
+## Benchmarks & Testing
 
 ```bash
-# Unit tests only
-cargo test --lib
+# Full test suite (unit, eval_search, functional_*, proptest_core)
+cargo test --locked
 
-# Functional suites only (ingest, opencode, search, mcp, cli)
-cargo test --test '*'
+# Retrieval quality eval (30-case corpus, Recall@1/3/5 & MRR)
+cargo test --locked --test eval_search -- --nocapture
 
-# Property-based tests (Tier 1 of the 3-tier verification pipeline)
-cargo test --test proptest_core
-
-# Full suite
-cargo test
+# Reproducible FTS5-only vs FTS5 + query_sql benchmark (release binary)
+cargo build --release --locked
+python3 benchmarks/run_bench.py --repeats 5
 ```
 
-For TLA+ protocol model checking (`IngestSync.tla`) and Kani bounded model checking (`truncate.rs`), see [formal/README.md](formal/README.md).
+See [benchmarks/README.md](benchmarks/README.md) for methodology and upstream LongMemEval V1-S usage, and [formal/README.md](formal/README.md) for TLA+ (`IngestSync.tla`) and Kani (`truncate.rs`) verification.
 
 ## Documentation
 
-- [ROADMAP.md](ROADMAP.md) — planned milestones and non-goals
+- [ROADMAP.md](ROADMAP.md) — `v1.0` architecture milestones and non-goals
 - [CHANGELOG.md](CHANGELOG.md) — notable changes per release
-- [docs/decision-architecture.md](docs/decision-architecture.md) — usage telemetry and local ONNX curation architecture
+- [benchmarks/README.md](benchmarks/README.md) — LongMemEval-style benchmark harness
 - [formal/README.md](formal/README.md) — 3-tier formal verification (`proptest`, TLA+, Kani)

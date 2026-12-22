@@ -1,7 +1,8 @@
 use crate::domain::{
-    estimate_tokens, CuratedMemoryRecord, EventDetailResult, RememberResult, SearchHit,
-    SessionContextResult, SessionKind, SessionSummary,
+    estimate_tokens, EventDetailResult, SearchHit, SessionContextResult, SessionKind,
+    SessionSummary, SqlQueryResult,
 };
+use crate::ingest::normalize::sanitize_single_line;
 use serde_json::Value;
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
@@ -228,70 +229,37 @@ pub fn format_sessions_compact(sessions: &[SessionSummary], sync_status: &Value)
     out.trim_end().to_string()
 }
 
-pub fn format_remember_compact(result: &RememberResult, sync_status: &Value) -> String {
-    let sync_note = format_sync_note(sync_status);
-    let key_tag = result
-        .topic_key
-        .as_deref()
-        .map(|k| format!(" key={}", k))
-        .unwrap_or_default();
-    let sup_tag = result
-        .superseded_id
-        .map(|id| format!(" (superseded id={})", id))
-        .unwrap_or_default();
-    format!(
-        "Saved curated memory id={} [{}]{}{}{}",
-        result.id, result.kind, key_tag, sup_tag, sync_note
-    )
-}
-
-pub fn format_recall_compact(
-    records: &[CuratedMemoryRecord],
-    list_topics: bool,
-    include_details: bool,
-    sync_status: &Value,
-) -> String {
+pub fn format_sql_compact(result: &SqlQueryResult, sync_status: &Value) -> String {
     let mut out = String::new();
+    let trunc_note = if result.truncated {
+        " [truncated at max_rows]"
+    } else {
+        ""
+    };
     let sync_note = format_sync_note(sync_status);
-    let _ = writeln!(out, "Curated memories ({}){}:", records.len(), sync_note);
+    let _ = writeln!(
+        out,
+        "Rows: {} ({} ms){}{}",
+        result.row_count, result.elapsed_ms, trunc_note, sync_note
+    );
 
-    for r in records {
-        let proj_tag = r
-            .project_path
-            .as_deref()
-            .map(basename_or_tail)
-            .filter(|p| !p.is_empty())
-            .unwrap_or("global");
-        let key_tag = r
-            .topic_key
-            .as_deref()
-            .map(|k| format!(" key={}", k))
-            .unwrap_or_default();
-        if list_topics {
-            let _ = writeln!(
-                out,
-                "- id={} [{}] ({}){} | {}",
-                r.id, r.kind, proj_tag, key_tag, r.title
-            );
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "- id={} [{}] ({}){} (recalls={}) | {}",
-            r.id, r.kind, proj_tag, key_tag, r.recall_count, r.title
-        );
-        let _ = writeln!(out, "  {}", r.summary);
-        if include_details {
-            if let Some(ref details) = r.details {
-                let _ = writeln!(out, "  details: {}", details);
-            }
-        }
-        if !r.source_event_ids.is_empty() {
-            let _ = writeln!(out, "  refs: events={:?}", r.source_event_ids);
-        }
+    if !result.columns.is_empty() {
+        let _ = writeln!(out, "{}", result.columns.join(" | "));
+    }
+    for row in &result.rows {
+        let cells: Vec<String> = row.iter().map(format_sql_cell).collect();
+        let _ = writeln!(out, "{}", cells.join(" | "));
     }
 
     out.trim_end().to_string()
+}
+
+fn format_sql_cell(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::String(s) => sanitize_single_line(s),
+        other => other.to_string(),
+    }
 }
 
 fn format_sync_note(sync_status: &Value) -> String {
@@ -496,5 +464,24 @@ mod tests {
         assert!(out.contains("proj=agent_memory | Main work"));
         assert!(out.contains("[sub<-parent-a] proj=agent_memory | (untitled)"));
         assert!(out.contains("[sub] proj=agent_memory | Orphan sub"));
+    }
+
+    #[test]
+    fn format_sql_compact_renders_header_truncation_and_sanitizes_cells() {
+        let res = SqlQueryResult {
+            columns: vec!["id".into(), "note".into()],
+            rows: vec![
+                vec![json!(1), json!("line1\nline2")],
+                vec![json!(2), Value::Null],
+            ],
+            row_count: 2,
+            truncated: true,
+            elapsed_ms: 4,
+        };
+        let out = format_sql_compact(&res, &json!({}));
+        assert!(out.contains("Rows: 2 (4 ms) [truncated at max_rows]"));
+        assert!(out.contains("id | note"));
+        assert!(out.contains("1 | line1 line2"));
+        assert!(out.contains("2 | NULL"));
     }
 }
