@@ -6,12 +6,13 @@ use agent_memory::domain::{
 use agent_memory::ingest;
 use agent_memory::mcp;
 use agent_memory::report::{build_report, render_html, ReportOptions};
+use agent_memory::service::{merge_session_filters, ContextRequest, DetailRequest, MemoryService};
 use agent_memory::storage::Storage;
 use agent_memory::text::short_id;
 use anyhow::{anyhow, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -57,138 +58,19 @@ enum Commands {
     },
 
     /// Search past events using native SQLite FTS5 (trigram + short-token fallback)
-    Search {
-        /// Search query (Korean, English, code identifiers, error messages)
-        query: String,
-
-        #[arg(short, long, default_value_t = 10)]
-        limit: usize,
-
-        #[arg(long)]
-        agent: Option<String>,
-
-        #[arg(long)]
-        project: Option<String>,
-
-        #[arg(long)]
-        session: Option<String>,
-
-        /// Restrict search to one or more session IDs (repeatable)
-        #[arg(long = "session-id")]
-        session_ids: Vec<String>,
-
-        #[arg(long)]
-        role: Option<String>,
-
-        #[arg(long = "type")]
-        event_type: Option<String>,
-
-        #[arg(long)]
-        from: Option<String>,
-
-        #[arg(long)]
-        to: Option<String>,
-
-        /// Exclude internal subagent sessions from search results
-        #[arg(long)]
-        no_subagents: bool,
-
-        /// Max hits per session when searching across all sessions (0 for unlimited)
-        #[arg(long, default_value_t = 2)]
-        max_per_session: usize,
-
-        /// Sort by most recent timestamp instead of BM25 relevance
-        #[arg(long)]
-        recent: bool,
-
-        /// Pagination offset into search results
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-
-        /// Skip automatic lazy sync before searching
-        #[arg(long)]
-        no_sync: bool,
-    },
+    Search(SearchArgs),
 
     /// Show surrounding conversation context around an event_id
-    Context {
-        event_id: i64,
-
-        #[arg(long, default_value_t = 3)]
-        before: usize,
-
-        #[arg(long, default_value_t = 3)]
-        after: usize,
-
-        #[arg(long, default_value_t = 8000)]
-        max_chars: usize,
-    },
+    Context(ContextArgs),
 
     /// Show detailed content of a single event_id
-    Detail {
-        event_id: i64,
-
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-
-        #[arg(long, default_value_t = 8000)]
-        limit: usize,
-
-        /// Attempt to load full untruncated content from original transcript file
-        #[arg(long)]
-        full: bool,
-    },
+    Detail(DetailArgs),
 
     /// List recent conversation sessions
-    Sessions {
-        #[arg(short, long, default_value_t = 15)]
-        limit: usize,
-
-        #[arg(long)]
-        project: Option<String>,
-
-        #[arg(long)]
-        agent: Option<String>,
-
-        /// Restrict listing to one or more session IDs (repeatable)
-        #[arg(long = "session-id")]
-        session_ids: Vec<String>,
-
-        #[arg(long)]
-        from: Option<String>,
-
-        #[arg(long)]
-        to: Option<String>,
-
-        /// Pagination offset
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-
-        /// Include internal subagent sessions
-        #[arg(long)]
-        include_subagents: bool,
-
-        #[arg(long)]
-        no_sync: bool,
-    },
+    Sessions(SessionsArgs),
 
     /// Execute a single read-only SQL query (SELECT/WITH/EXPLAIN SELECT) against the event log DB
-    Sql {
-        /// SQL query text
-        query: String,
-
-        /// Maximum rows to return (max 500)
-        #[arg(long, default_value_t = 100)]
-        max_rows: usize,
-
-        /// Timeout in milliseconds (50..=10000)
-        #[arg(long, default_value_t = 2000)]
-        timeout_ms: u64,
-
-        /// Skip automatic lazy sync before executing SQL
-        #[arg(long)]
-        no_sync: bool,
-    },
+    Sql(SqlArgs),
 
     /// Show database size, session/event counts, and sync status
     Stats,
@@ -201,56 +83,183 @@ enum Commands {
     },
 
     /// Generate a self-contained single-file HTML report of memory contents and usage
-    Report {
-        /// Output HTML file path (use '-' to write HTML to stdout)
-        #[arg(short, long, default_value = "agent-memory-report.html")]
-        out: PathBuf,
-
-        /// Relative time window for usage metrics (e.g. 30d, 7d, 24h, or all)
-        #[arg(long, default_value = "30d")]
-        since: String,
-
-        /// Max sessions to embed in the report
-        #[arg(long, default_value_t = 50)]
-        session_limit: usize,
-
-        /// Max top/zero-result/recent usage queries to embed
-        #[arg(long, default_value_t = 50)]
-        query_limit: usize,
-
-        /// Include internal subagent sessions in the sessions table
-        #[arg(long)]
-        include_subagents: bool,
-    },
+    Report(ReportArgs),
 
     /// Merge FTS5 index segments and vacuum freed pages to shrink DB size
     Compact,
 
     /// Delete a session from the database (optionally exclude from future syncs)
-    DeleteSession {
-        session_id: String,
-
-        /// Permanently exclude this session_id from future syncs
-        #[arg(long)]
-        exclude: bool,
-
-        /// Optional reason recorded when excluding
-        #[arg(long)]
-        reason: Option<String>,
-    },
+    DeleteSession(DeleteSessionArgs),
 }
 
-fn run_lazy_sync(storage: &mut Storage, cfg: &Config) -> Result<()> {
-    if let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? {
-        let adapters = ingest::default_adapters(cfg);
-        let _ = ingest::sync_all(
-            storage,
-            &adapters,
-            cfg,
-            Some(Duration::from_millis(cfg.lazy_sync_budget_ms)),
-        )?;
-    }
-    Ok(())
+#[derive(Args)]
+struct SearchArgs {
+    /// Search query (Korean, English, code identifiers, error messages)
+    query: String,
+
+    #[arg(short, long, default_value_t = 10)]
+    limit: usize,
+
+    #[arg(long)]
+    agent: Option<String>,
+
+    #[arg(long)]
+    project: Option<String>,
+
+    #[arg(long)]
+    session: Option<String>,
+
+    /// Restrict search to one or more session IDs (repeatable)
+    #[arg(long = "session-id")]
+    session_ids: Vec<String>,
+
+    #[arg(long)]
+    role: Option<String>,
+
+    #[arg(long = "type")]
+    event_type: Option<String>,
+
+    #[arg(long)]
+    from: Option<String>,
+
+    #[arg(long)]
+    to: Option<String>,
+
+    /// Exclude internal subagent sessions from search results
+    #[arg(long)]
+    no_subagents: bool,
+
+    /// Max hits per session when searching across all sessions (0 for unlimited)
+    #[arg(long, default_value_t = 2)]
+    max_per_session: usize,
+
+    /// Sort by most recent timestamp instead of BM25 relevance
+    #[arg(long)]
+    recent: bool,
+
+    /// Pagination offset into search results
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    /// Skip automatic lazy sync before searching
+    #[arg(long)]
+    no_sync: bool,
+}
+
+#[derive(Args)]
+struct ContextArgs {
+    event_id: i64,
+
+    #[arg(long, default_value_t = 3)]
+    before: usize,
+
+    #[arg(long, default_value_t = 3)]
+    after: usize,
+
+    #[arg(long, default_value_t = 8000)]
+    max_chars: usize,
+}
+
+#[derive(Args)]
+struct DetailArgs {
+    event_id: i64,
+
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    #[arg(long, default_value_t = 8000)]
+    limit: usize,
+
+    /// Attempt to load full untruncated content from original transcript file
+    #[arg(long)]
+    full: bool,
+}
+
+#[derive(Args)]
+struct SessionsArgs {
+    #[arg(short, long, default_value_t = 15)]
+    limit: usize,
+
+    #[arg(long)]
+    project: Option<String>,
+
+    #[arg(long)]
+    agent: Option<String>,
+
+    /// Restrict listing to one or more session IDs (repeatable)
+    #[arg(long = "session-id")]
+    session_ids: Vec<String>,
+
+    #[arg(long)]
+    from: Option<String>,
+
+    #[arg(long)]
+    to: Option<String>,
+
+    /// Pagination offset
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    /// Include internal subagent sessions
+    #[arg(long)]
+    include_subagents: bool,
+
+    #[arg(long)]
+    no_sync: bool,
+}
+
+#[derive(Args)]
+struct SqlArgs {
+    /// SQL query text
+    query: String,
+
+    /// Maximum rows to return (max 500)
+    #[arg(long, default_value_t = 100)]
+    max_rows: usize,
+
+    /// Timeout in milliseconds (50..=10000)
+    #[arg(long, default_value_t = 2000)]
+    timeout_ms: u64,
+
+    /// Skip automatic lazy sync before executing SQL
+    #[arg(long)]
+    no_sync: bool,
+}
+
+#[derive(Args)]
+struct ReportArgs {
+    /// Output HTML file path (use '-' to write HTML to stdout)
+    #[arg(short, long, default_value = "agent-memory-report.html")]
+    out: PathBuf,
+
+    /// Relative time window for usage metrics (e.g. 30d, 7d, 24h, or all)
+    #[arg(long, default_value = "30d")]
+    since: String,
+
+    /// Max sessions to embed in the report
+    #[arg(long, default_value_t = 50)]
+    session_limit: usize,
+
+    /// Max top/zero-result/recent usage queries to embed
+    #[arg(long, default_value_t = 50)]
+    query_limit: usize,
+
+    /// Include internal subagent sessions in the sessions table
+    #[arg(long)]
+    include_subagents: bool,
+}
+
+#[derive(Args)]
+struct DeleteSessionArgs {
+    session_id: String,
+
+    /// Permanently exclude this session_id from future syncs
+    #[arg(long)]
+    exclude: bool,
+
+    /// Optional reason recorded when excluding
+    #[arg(long)]
+    reason: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -259,516 +268,447 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Mcp => mcp::run_stdio_server(cfg),
-        Commands::Sync { budget_ms, force } => {
-            let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? else {
-                return Err(anyhow!(
-                    "another agent-memory sync process is already running for {}",
-                    cfg.db_path.display()
-                ));
-            };
-            let mut storage = Storage::open(&cfg.db_path)?;
-            if force {
-                storage.clear_synced_data()?;
-            }
-            let adapters = ingest::default_adapters(&cfg);
-            let budget = budget_ms.map(Duration::from_millis);
-            let report = ingest::sync_all(&mut storage, &adapters, &cfg, budget)?;
-            if force {
-                storage.optimize_fts(true)?;
-            } else if report.events_inserted >= 200 || report.files_synced >= 5 {
-                storage.optimize_fts(false)?;
-            }
+        Commands::Sync { budget_ms, force } => cmd_sync(&cfg, cli.json, budget_ms, force),
+        Commands::Search(args) => cmd_search(&cfg, cli.json, args),
+        Commands::Context(args) => cmd_context(&cfg, cli.json, args),
+        Commands::Detail(args) => cmd_detail(&cfg, cli.json, args),
+        Commands::Sessions(args) => cmd_sessions(&cfg, cli.json, args),
+        Commands::Sql(args) => cmd_sql(&cfg, cli.json, args),
+        Commands::Stats => cmd_stats(&cfg, cli.json),
+        Commands::Usage { since } => cmd_usage(&cfg, cli.json, &since),
+        Commands::Report(args) => cmd_report(&cfg, cli.json, args),
+        Commands::Compact => cmd_compact(&cfg, cli.json),
+        Commands::DeleteSession(args) => cmd_delete_session(&cfg, args),
+    }
+}
 
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
-                    "Synced {}/{} files | +{} inserted ({} skipped) | {} ms{}",
-                    report.files_synced,
-                    report.files_scanned,
-                    report.events_inserted,
-                    report.events_skipped,
-                    report.elapsed_ms,
-                    if report.budget_reached {
-                        format!(" [budget reached, {} remaining]", report.remaining_files)
-                    } else {
-                        String::new()
-                    }
-                );
-            }
-            Ok(())
+fn cmd_sync(cfg: &Config, json: bool, budget_ms: Option<u64>, force: bool) -> Result<()> {
+    let Some(_lock) = ingest::try_acquire_sync_lock(&cfg.db_path)? else {
+        return Err(anyhow!(
+            "another agent-memory sync process is already running for {}",
+            cfg.db_path.display()
+        ));
+    };
+    let mut storage = Storage::open(&cfg.db_path)?;
+    if force {
+        storage.clear_synced_data()?;
+    }
+    let adapters = ingest::default_adapters(cfg);
+    let report = ingest::sync_all(
+        &mut storage,
+        &adapters,
+        cfg,
+        budget_ms.map(Duration::from_millis),
+    )?;
+    if force {
+        storage.optimize_fts(true)?;
+    } else if report.events_inserted >= 200 || report.files_synced >= 5 {
+        storage.optimize_fts(false)?;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let budget_note = if report.budget_reached {
+            format!(" [budget reached, {} remaining]", report.remaining_files)
+        } else {
+            String::new()
+        };
+        println!(
+            "Synced {}/{} files | +{} inserted ({} skipped) | {} ms{}",
+            report.files_synced,
+            report.files_scanned,
+            report.events_inserted,
+            report.events_skipped,
+            report.elapsed_ms,
+            budget_note
+        );
+    }
+    Ok(())
+}
+
+fn cmd_search(cfg: &Config, json: bool, args: SearchArgs) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let mut service = MemoryService::new(&mut storage, cfg, "cli");
+    if !args.no_sync {
+        let _ = service.lazy_sync()?;
+    }
+    let q = SearchQuery {
+        query: args.query,
+        source_agent: args.agent,
+        project: args.project,
+        boost_project: None,
+        session_ids: merge_session_filters(args.session, args.session_ids),
+        role: args.role.as_deref().map(str::parse::<Role>).transpose()?,
+        event_type: args
+            .event_type
+            .as_deref()
+            .map(str::parse::<EventType>)
+            .transpose()?,
+        date_from: args.from,
+        date_to: args.to,
+        include_subagents: !args.no_subagents,
+        max_per_session: (args.max_per_session > 0).then_some(args.max_per_session),
+        sort: if args.recent {
+            SortOrder::Recent
+        } else {
+            SortOrder::Relevance
+        },
+        offset: args.offset,
+        limit: args.limit,
+    };
+    let hits = service.search(CLI_TOOL_SEARCH, &q)?.hits;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&hits)?);
+        return Ok(());
+    }
+    if hits.is_empty() {
+        println!("No matches found.");
+        return Ok(());
+    }
+    for hit in hits {
+        let tool_tag = hit
+            .tool_name
+            .as_deref()
+            .map(|t| format!(" ({})", t))
+            .unwrap_or_default();
+        let trunc_tag = if hit.truncated { " [truncated]" } else { "" };
+        let parent_tag = hit
+            .parent_session_id
+            .as_deref()
+            .map(|p| format!(" parent={}", short_id(p)))
+            .unwrap_or_default();
+        println!(
+            "[#{}] {} | {} | {}/{}{}{} | session={}{}",
+            hit.event_id,
+            hit.timestamp,
+            hit.source_agent,
+            hit.role,
+            hit.event_type,
+            tool_tag,
+            trunc_tag,
+            short_id(&hit.session_id),
+            parent_tag
+        );
+        if let Some(title) = &hit.session_title {
+            println!("  title: {}", title);
         }
-        Commands::Search {
-            query,
-            limit,
-            agent,
-            project,
-            session,
-            session_ids,
-            role,
-            event_type,
-            from,
-            to,
-            no_subagents,
-            max_per_session,
-            recent,
-            offset,
-            no_sync,
-        } => {
-            let mut storage = Storage::open(&cfg.db_path)?;
-            if !no_sync {
-                run_lazy_sync(&mut storage, &cfg)?;
-            }
+        println!("  {}\n", hit.snippet);
+    }
+    Ok(())
+}
 
-            let parsed_role = role.as_deref().map(str::parse::<Role>).transpose()?;
-            let parsed_event_type = event_type
+fn cmd_context(cfg: &Config, json: bool, args: ContextArgs) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let service = MemoryService::new(&mut storage, cfg, "cli");
+    let ctx = service.session_context(
+        CLI_TOOL_CONTEXT,
+        ContextRequest {
+            event_id: args.event_id,
+            before: args.before,
+            after: args.after,
+            max_chars: args.max_chars,
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&ctx)?);
+        return Ok(());
+    }
+    println!(
+        "Session {} ({}) — {}",
+        ctx.session.session_id,
+        ctx.session.source_agent,
+        ctx.session.title.as_deref().unwrap_or("(untitled)")
+    );
+    println!("{}", "-".repeat(72));
+    for ev in ctx.events {
+        let marker = if ev.is_anchor { ">>> " } else { "    " };
+        println!(
+            "{}[#{}] {} {}/{}:",
+            marker, ev.id, ev.timestamp, ev.role, ev.event_type
+        );
+        println!("{}\n", ev.content);
+    }
+    Ok(())
+}
+
+fn cmd_detail(cfg: &Config, json: bool, args: DetailArgs) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let service = MemoryService::new(&mut storage, cfg, "cli");
+    let detail = service.event_detail(
+        CLI_TOOL_DETAIL,
+        DetailRequest {
+            event_id: args.event_id,
+            offset: args.offset,
+            limit: args.limit,
+            full: args.full,
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&detail)?);
+        return Ok(());
+    }
+    let src_tag = if detail.loaded_from_source {
+        " [loaded from original transcript]"
+    } else {
+        ""
+    };
+    println!(
+        "[#{}] {} | session={} | {}/{} | chars {}-{} of {}{}",
+        detail.id,
+        detail.timestamp,
+        detail.session_id,
+        detail.role,
+        detail.event_type,
+        detail.offset,
+        detail.offset + detail.returned_chars,
+        detail.total_chars,
+        src_tag
+    );
+    println!("{}", "-".repeat(72));
+    println!("{}", detail.content);
+    Ok(())
+}
+
+fn cmd_sessions(cfg: &Config, json: bool, args: SessionsArgs) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let mut service = MemoryService::new(&mut storage, cfg, "cli");
+    if !args.no_sync {
+        let _ = service.lazy_sync()?;
+    }
+    let sessions = service.list_sessions(
+        CLI_TOOL_SESSIONS,
+        &ListSessionsQuery {
+            project: args.project,
+            source_agent: args.agent,
+            session_ids: (!args.session_ids.is_empty()).then_some(args.session_ids),
+            date_from: args.from,
+            date_to: args.to,
+            include_subagents: args.include_subagents,
+            offset: args.offset,
+            limit: args.limit,
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&sessions)?);
+        return Ok(());
+    }
+    if sessions.is_empty() {
+        println!("No sessions indexed yet.");
+        return Ok(());
+    }
+    for s in sessions {
+        let parent_tag = if s.session_kind == SessionKind::Subagent {
+            s.parent_session_id
                 .as_deref()
-                .map(str::parse::<EventType>)
-                .transpose()?;
+                .map(|p| format!(" [<- {}]", short_id(p)))
+                .unwrap_or_else(|| " [subagent]".to_string())
+        } else {
+            String::new()
+        };
+        println!(
+            "{} | {} | {:>4} events | {}{} | {}",
+            s.updated_at,
+            s.source_agent,
+            s.event_count,
+            short_id(&s.session_id),
+            parent_tag,
+            s.title.as_deref().unwrap_or("(untitled)")
+        );
+    }
+    Ok(())
+}
 
-            let merged_session_ids = match (session, session_ids.is_empty()) {
-                (Some(s), true) => Some(vec![s]),
-                (Some(s), false) => Some(session_ids.into_iter().filter(|id| id == &s).collect()),
-                (None, false) => Some(session_ids),
-                (None, true) => None,
-            };
+fn cmd_sql(cfg: &Config, json: bool, args: SqlArgs) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let mut service = MemoryService::new(&mut storage, cfg, "cli");
+    if !args.no_sync {
+        let _ = service.lazy_sync()?;
+    }
+    let result = service.query_sql(
+        CLI_TOOL_SQL,
+        &args.query,
+        &SqlQueryOptions {
+            max_rows: args.max_rows,
+            timeout_ms: args.timeout_ms,
+            ..Default::default()
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    let trunc = if result.truncated { " [truncated]" } else { "" };
+    println!(
+        "Rows: {} ({} ms){}",
+        result.row_count, result.elapsed_ms, trunc
+    );
+    if !result.columns.is_empty() {
+        println!("{}", result.columns.join(" | "));
+    }
+    for row in &result.rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|v| match v {
+                serde_json::Value::Null => "NULL".to_string(),
+                serde_json::Value::String(s) => s.replace(['\r', '\n'], " "),
+                other => other.to_string(),
+            })
+            .collect();
+        println!("{}", cells.join(" | "));
+    }
+    Ok(())
+}
 
-            let t0 = Instant::now();
-            let search_res = storage.search_with_meta(&SearchQuery {
-                query: query.clone(),
-                source_agent: agent,
-                project,
-                boost_project: None,
-                session_ids: merged_session_ids,
-                role: parsed_role,
-                event_type: parsed_event_type,
-                date_from: from,
-                date_to: to,
-                include_subagents: !no_subagents,
-                max_per_session: if max_per_session == 0 {
-                    None
-                } else {
-                    Some(max_per_session)
-                },
-                sort: if recent {
-                    SortOrder::Recent
-                } else {
-                    SortOrder::Relevance
-                },
-                offset,
-                limit,
-            })?;
-            if cfg.usage_metrics {
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_search_usage(
-                    "cli",
-                    CLI_TOOL_SEARCH,
-                    &query,
-                    &search_res,
-                    elapsed_ms,
-                );
-            }
-            let hits = search_res.hits;
+fn cmd_stats(cfg: &Config, json: bool) -> Result<()> {
+    let storage = Storage::open(&cfg.db_path)?;
+    let stats = storage.stats()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+        return Ok(());
+    }
+    println!("DB Path  : {}", stats.db_path);
+    println!(
+        "DB Size  : {:.2} MB ({} bytes)",
+        stats.db_size_bytes as f64 / (1024.0 * 1024.0),
+        stats.db_size_bytes
+    );
+    println!(
+        "Sessions : {} (excluded: {})",
+        stats.session_count, stats.excluded_session_count
+    );
+    println!("Events   : {}", stats.event_count);
+    println!("Cursors  : {}", stats.cursor_count);
+    for a in stats.agents {
+        println!(
+            "  - {}: {} sessions, {} events",
+            a.source_agent, a.sessions, a.events
+        );
+    }
+    Ok(())
+}
 
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&hits)?);
-            } else if hits.is_empty() {
-                println!("No matches found.");
-            } else {
-                for hit in hits {
-                    let tool_tag = hit
-                        .tool_name
-                        .as_deref()
-                        .map(|t| format!(" ({})", t))
-                        .unwrap_or_default();
-                    let trunc_tag = if hit.truncated { " [truncated]" } else { "" };
-                    let parent_tag = hit
-                        .parent_session_id
-                        .as_deref()
-                        .map(|p| format!(" parent={}", short_id(p)))
-                        .unwrap_or_default();
-                    println!(
-                        "[#{}] {} | {} | {}/{}{}{} | session={}{}",
-                        hit.event_id,
-                        hit.timestamp,
-                        hit.source_agent,
-                        hit.role,
-                        hit.event_type,
-                        tool_tag,
-                        trunc_tag,
-                        short_id(&hit.session_id),
-                        parent_tag
-                    );
-                    if let Some(title) = &hit.session_title {
-                        println!("  title: {}", title);
-                    }
-                    println!("  {}\n", hit.snippet);
-                }
-            }
-            Ok(())
-        }
-        Commands::Context {
-            event_id,
-            before,
-            after,
-            max_chars,
-        } => {
-            let storage = Storage::open(&cfg.db_path)?;
-            let t0 = Instant::now();
-            let ctx = storage.get_session_context(event_id, before, after, max_chars)?;
-            if cfg.usage_metrics {
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_followup_usage(
-                    "cli",
-                    CLI_TOOL_CONTEXT,
-                    &[event_id],
-                    ctx.events.len(),
-                    elapsed_ms,
-                );
-            }
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&ctx)?);
-            } else {
-                println!(
-                    "Session {} ({}) — {}",
-                    ctx.session.session_id,
-                    ctx.session.source_agent,
-                    ctx.session.title.as_deref().unwrap_or("(untitled)")
-                );
-                println!("{}", "-".repeat(72));
-                for ev in ctx.events {
-                    let marker = if ev.is_anchor { ">>> " } else { "    " };
-                    println!(
-                        "{}[#{}] {} {}/{}:",
-                        marker, ev.id, ev.timestamp, ev.role, ev.event_type
-                    );
-                    println!("{}\n", ev.content);
-                }
-            }
-            Ok(())
-        }
-        Commands::Detail {
-            event_id,
-            offset,
-            limit,
-            full,
-        } => {
-            let storage = Storage::open(&cfg.db_path)?;
-            let redact = cfg.redact_secrets;
-            let t0 = Instant::now();
-            let detail = storage.get_event_detail(
-                event_id,
-                offset,
-                limit,
-                full,
-                |file, byte_offset, line| {
-                    ingest::read_raw_content_from_source(file, byte_offset, line, redact)
-                },
-            )?;
-            if cfg.usage_metrics {
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_followup_usage(
-                    "cli",
-                    CLI_TOOL_DETAIL,
-                    &[event_id],
-                    1,
-                    elapsed_ms,
-                );
-            }
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&detail)?);
-            } else {
-                println!(
-                    "[#{}] {} | session={} | {}/{} | chars {}-{} of {}{}",
-                    detail.id,
-                    detail.timestamp,
-                    detail.session_id,
-                    detail.role,
-                    detail.event_type,
-                    detail.offset,
-                    detail.offset + detail.returned_chars,
-                    detail.total_chars,
-                    if detail.loaded_from_source {
-                        " [loaded from original transcript]"
-                    } else {
-                        ""
-                    }
-                );
-                println!("{}", "-".repeat(72));
-                println!("{}", detail.content);
-            }
-            Ok(())
-        }
-        Commands::Sessions {
-            limit,
-            project,
-            agent,
-            session_ids,
-            from,
-            to,
-            offset,
-            include_subagents,
-            no_sync,
-        } => {
-            let mut storage = Storage::open(&cfg.db_path)?;
-            if !no_sync {
-                run_lazy_sync(&mut storage, &cfg)?;
-            }
-
-            let t0 = Instant::now();
-            let sessions = storage.list_sessions(&ListSessionsQuery {
-                project,
-                source_agent: agent,
-                session_ids: (!session_ids.is_empty()).then_some(session_ids),
-                date_from: from,
-                date_to: to,
-                include_subagents,
-                offset,
-                limit,
-            })?;
-            if cfg.usage_metrics {
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_other_usage(
-                    "cli",
-                    CLI_TOOL_SESSIONS,
-                    sessions.len(),
-                    elapsed_ms,
-                );
-            }
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&sessions)?);
-            } else if sessions.is_empty() {
-                println!("No sessions indexed yet.");
-            } else {
-                for s in sessions {
-                    let parent_tag = if s.session_kind == SessionKind::Subagent {
-                        s.parent_session_id
-                            .as_deref()
-                            .map(|p| format!(" [<- {}]", short_id(p)))
-                            .unwrap_or_else(|| " [subagent]".to_string())
-                    } else {
-                        String::new()
-                    };
-                    println!(
-                        "{} | {} | {:>4} events | {}{} | {}",
-                        s.updated_at,
-                        s.source_agent,
-                        s.event_count,
-                        short_id(&s.session_id),
-                        parent_tag,
-                        s.title.as_deref().unwrap_or("(untitled)")
-                    );
-                }
-            }
-            Ok(())
-        }
-        Commands::Sql {
-            query,
-            max_rows,
-            timeout_ms,
-            no_sync,
-        } => {
-            let mut storage = Storage::open(&cfg.db_path)?;
-            if !no_sync {
-                run_lazy_sync(&mut storage, &cfg)?;
-            }
-
-            let t0 = Instant::now();
-            let result = storage.query_sql(
-                &query,
-                &SqlQueryOptions {
-                    max_rows,
-                    timeout_ms,
-                    ..Default::default()
-                },
-            )?;
-            if cfg.usage_metrics {
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ =
-                    storage.record_other_usage("cli", CLI_TOOL_SQL, result.row_count, elapsed_ms);
-            }
-
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                let trunc = if result.truncated { " [truncated]" } else { "" };
-                println!(
-                    "Rows: {} ({} ms){}",
-                    result.row_count, result.elapsed_ms, trunc
-                );
-                if !result.columns.is_empty() {
-                    println!("{}", result.columns.join(" | "));
-                }
-                for row in &result.rows {
-                    let cells: Vec<String> = row
-                        .iter()
-                        .map(|v| match v {
-                            serde_json::Value::Null => "NULL".to_string(),
-                            serde_json::Value::String(s) => s.replace(['\r', '\n'], " "),
-                            other => other.to_string(),
-                        })
-                        .collect();
-                    println!("{}", cells.join(" | "));
-                }
-            }
-            Ok(())
-        }
-        Commands::Stats => {
-            let storage = Storage::open(&cfg.db_path)?;
-            let stats = storage.stats()?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&stats)?);
-            } else {
-                println!("DB Path  : {}", stats.db_path);
-                println!(
-                    "DB Size  : {:.2} MB ({} bytes)",
-                    stats.db_size_bytes as f64 / (1024.0 * 1024.0),
-                    stats.db_size_bytes
-                );
-                println!(
-                    "Sessions : {} (excluded: {})",
-                    stats.session_count, stats.excluded_session_count
-                );
-                println!("Events   : {}", stats.event_count);
-                println!("Cursors  : {}", stats.cursor_count);
-                for a in stats.agents {
-                    println!(
-                        "  - {}: {} sessions, {} events",
-                        a.source_agent, a.sessions, a.events
-                    );
-                }
-            }
-            Ok(())
-        }
-        Commands::Usage { since } => {
-            let storage = Storage::open(&cfg.db_path)?;
-            let summary = storage.usage_summary(&since)?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&summary)?);
-            } else {
-                println!("Usage summary (since {}):", summary.since);
-                println!("  Total calls:      {}", summary.total_calls);
-                println!("  Search calls:     {}", summary.search_calls);
-                println!(
-                    "  Zero-result rate: {:.1}% ({}/{})",
-                    summary.zero_result_rate * 100.0,
-                    summary.zero_result_searches,
-                    summary.search_calls
-                );
-                println!(
-                    "  Repeated queries: {:.1}%",
-                    summary.repeated_query_rate * 100.0
-                );
-                println!(
-                    "  Follow-up rate:   {:.1}% ({}/{})",
-                    summary.follow_up_rate * 100.0,
-                    summary.followed_up_searches,
-                    summary.search_calls
-                );
-                match summary.follow_up_mrr {
-                    Some(mrr) => println!("  Follow-up MRR:    {:.3}", mrr),
-                    None => println!("  Follow-up MRR:    n/a"),
-                }
-                println!("  Avg latency:      {:.1} ms", summary.avg_latency_ms);
-                if !summary.calls_by_tool.is_empty() {
-                    println!("  By tool:");
-                    for t in &summary.calls_by_tool {
-                        println!("    - {}: {}", t.tool_name, t.calls);
-                    }
-                }
-                if !summary.calls_by_agent.is_empty() {
-                    println!("  By agent:");
-                    for a in &summary.calls_by_agent {
-                        println!("    - {}: {}", a.caller_agent, a.calls);
-                    }
-                }
-            }
-            Ok(())
-        }
-        Commands::Report {
-            out,
-            since,
-            session_limit,
-            query_limit,
-            include_subagents,
-        } => {
-            let storage = Storage::open(&cfg.db_path)?;
-            let opts = ReportOptions {
-                since,
-                session_limit,
-                query_limit,
-                include_subagents,
-            };
-            let data = build_report(&storage, &opts)?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-                return Ok(());
-            }
-            let html = render_html(&data)?;
-            if out.as_os_str() == "-" {
-                print!("{}", html);
-            } else {
-                if let Some(parent) = out.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                std::fs::write(&out, html.as_bytes())?;
-                println!(
-                    "Wrote HTML report to {} ({} sessions, {} events, {} usage calls)",
-                    out.display(),
-                    data.stats.session_count,
-                    data.stats.event_count,
-                    data.usage.total_calls
-                );
-            }
-            Ok(())
-        }
-        Commands::Compact => {
-            let mut storage = Storage::open(&cfg.db_path)?;
-            let before_bytes = storage.stats()?.db_size_bytes;
-            storage.optimize_fts(true)?;
-            let after_bytes = storage.stats()?.db_size_bytes;
-
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "db_path": cfg.db_path.display().to_string(),
-                        "before_bytes": before_bytes,
-                        "after_bytes": after_bytes,
-                        "saved_bytes": before_bytes.saturating_sub(after_bytes),
-                    }))?
-                );
-            } else {
-                println!(
-                    "Compacted {}: {:.2} MB -> {:.2} MB (saved {:.2} MB)",
-                    cfg.db_path.display(),
-                    before_bytes as f64 / (1024.0 * 1024.0),
-                    after_bytes as f64 / (1024.0 * 1024.0),
-                    before_bytes.saturating_sub(after_bytes) as f64 / (1024.0 * 1024.0)
-                );
-            }
-            Ok(())
-        }
-        Commands::DeleteSession {
-            session_id,
-            exclude,
-            reason,
-        } => {
-            let mut storage = Storage::open(&cfg.db_path)?;
-            let deleted = storage.delete_session(&session_id, exclude, reason.as_deref())?;
-            println!(
-                "Deleted session {} ({} events){}",
-                session_id,
-                deleted,
-                if exclude {
-                    " and excluded from future syncs"
-                } else {
-                    ""
-                }
-            );
-            Ok(())
+fn cmd_usage(cfg: &Config, json: bool, since: &str) -> Result<()> {
+    let storage = Storage::open(&cfg.db_path)?;
+    let summary = storage.usage_summary(since)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    println!("Usage summary (since {}):", summary.since);
+    println!("  Total calls:      {}", summary.total_calls);
+    println!("  Search calls:     {}", summary.search_calls);
+    println!(
+        "  Zero-result rate: {:.1}% ({}/{})",
+        summary.zero_result_rate * 100.0,
+        summary.zero_result_searches,
+        summary.search_calls
+    );
+    println!(
+        "  Repeated queries: {:.1}%",
+        summary.repeated_query_rate * 100.0
+    );
+    println!(
+        "  Follow-up rate:   {:.1}% ({}/{})",
+        summary.follow_up_rate * 100.0,
+        summary.followed_up_searches,
+        summary.search_calls
+    );
+    match summary.follow_up_mrr {
+        Some(mrr) => println!("  Follow-up MRR:    {:.3}", mrr),
+        None => println!("  Follow-up MRR:    n/a"),
+    }
+    println!("  Avg latency:      {:.1} ms", summary.avg_latency_ms);
+    if !summary.calls_by_tool.is_empty() {
+        println!("  By tool:");
+        for t in &summary.calls_by_tool {
+            println!("    - {}: {}", t.tool_name, t.calls);
         }
     }
+    if !summary.calls_by_agent.is_empty() {
+        println!("  By agent:");
+        for a in &summary.calls_by_agent {
+            println!("    - {}: {}", a.caller_agent, a.calls);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_report(cfg: &Config, json: bool, args: ReportArgs) -> Result<()> {
+    let storage = Storage::open(&cfg.db_path)?;
+    let data = build_report(
+        &storage,
+        &ReportOptions {
+            since: args.since,
+            session_limit: args.session_limit,
+            query_limit: args.query_limit,
+            include_subagents: args.include_subagents,
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+        return Ok(());
+    }
+    let html = render_html(&data)?;
+    if args.out.as_os_str() == "-" {
+        print!("{}", html);
+        return Ok(());
+    }
+    if let Some(parent) = args.out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&args.out, html.as_bytes())?;
+    println!(
+        "Wrote HTML report to {} ({} sessions, {} events, {} usage calls)",
+        args.out.display(),
+        data.stats.session_count,
+        data.stats.event_count,
+        data.usage.total_calls
+    );
+    Ok(())
+}
+
+fn cmd_compact(cfg: &Config, json: bool) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let before_bytes = storage.stats()?.db_size_bytes;
+    storage.optimize_fts(true)?;
+    let after_bytes = storage.stats()?.db_size_bytes;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "db_path": cfg.db_path.display().to_string(),
+                "before_bytes": before_bytes,
+                "after_bytes": after_bytes,
+                "saved_bytes": before_bytes.saturating_sub(after_bytes),
+            }))?
+        );
+    } else {
+        println!(
+            "Compacted {}: {:.2} MB -> {:.2} MB (saved {:.2} MB)",
+            cfg.db_path.display(),
+            before_bytes as f64 / (1024.0 * 1024.0),
+            after_bytes as f64 / (1024.0 * 1024.0),
+            before_bytes.saturating_sub(after_bytes) as f64 / (1024.0 * 1024.0)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_delete_session(cfg: &Config, args: DeleteSessionArgs) -> Result<()> {
+    let mut storage = Storage::open(&cfg.db_path)?;
+    let deleted = storage.delete_session(&args.session_id, args.exclude, args.reason.as_deref())?;
+    let note = if args.exclude {
+        " and excluded from future syncs"
+    } else {
+        ""
+    };
+    println!(
+        "Deleted session {} ({} events){}",
+        args.session_id, deleted, note
+    );
+    Ok(())
 }

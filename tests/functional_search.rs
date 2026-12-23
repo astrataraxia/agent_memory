@@ -909,3 +909,161 @@ fn max_per_session_never_starves_rare_session_and_mixed_or_keeps_short_tokens() 
     assert_eq!(mixed_or.hits.len(), 1);
     assert_eq!(mixed_or.hits[0].session_id, "sess-other");
 }
+
+#[test]
+fn explicit_or_queries_handle_hybrid_grouped_negation_and_literal() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-or",
+        &[
+            user_line(
+                0,
+                "2026-12-22T00:00:00Z",
+                "Configuring skill directory layout",
+            ),
+            user_line(1, "2026-12-22T00:01:00Z", "스킬 문서 위치 확인"),
+            user_line(
+                2,
+                "2026-12-22T00:02:00Z",
+                "Gemini Web MCP Project Design overview",
+            ),
+            user_line(3, "2026-12-22T00:03:00Z", "gemini-web daemon restart steps"),
+            user_line(4, "2026-12-22T00:04:00Z", "unrelated daemon status only"),
+            user_line(5, "2026-12-22T00:05:00Z", "네트워크 설정 최적화"),
+            user_line(6, "2026-12-22T00:06:00Z", "logical OR operator literal"),
+        ],
+    );
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+
+    let search = |q: &str| {
+        storage
+            .search_with_meta(&SearchQuery {
+                query: q.into(),
+                max_per_session: None,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+
+    let hybrid = search("skill OR 스킬");
+    assert!(!hybrid.relaxed_or);
+    assert_eq!(hybrid.hits.len(), 2);
+
+    let grouped = search("\"Gemini Web MCP Project Design\" OR \"gemini-web\" daemon");
+    assert!(!grouped.relaxed_or);
+    assert_eq!(grouped.hits.len(), 2);
+    assert!(grouped
+        .hits
+        .iter()
+        .all(|h| !h.snippet.contains("unrelated daemon")));
+
+    let multi =
+        search("internet OR network OR sysctl OR bbr OR dns OR optimize OR 인터넷 OR 네트워크");
+    assert!(!multi.relaxed_or);
+    assert_eq!(multi.hits.len(), 1);
+    assert!(multi.hits[0].snippet.contains("네트워크"));
+
+    let negated = search("skill OR 스킬 -layout");
+    assert!(!negated.relaxed_or);
+    assert_eq!(negated.hits.len(), 1);
+    assert!(negated.hits[0].snippet.contains("스킬"));
+
+    assert!(search("\"OR\"")
+        .hits
+        .iter()
+        .any(|h| h.snippet.contains("operator")));
+    assert!(search("OR")
+        .hits
+        .iter()
+        .any(|h| h.snippet.contains("operator")));
+}
+
+#[test]
+fn explicit_or_hybrid_prevents_bm25_leak_and_supports_mixed_branch_and_title_boost() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-leak",
+        &[
+            user_line(0, "2026-12-22T00:00:00Z", "skill and 스킬 both present"),
+            user_line(1, "2026-12-22T00:00:00Z", "스킬 only present"),
+            user_line(2, "2026-12-22T00:00:00Z", "skill only without match"),
+            user_line(3, "2026-12-22T00:00:00Z", "lock alone must not match"),
+            user_line(4, "2026-12-22T00:00:00Z", "db lock should match"),
+        ],
+    );
+    env.write_session_lines(
+        "sess-title-ko",
+        &[user_line(0, "2026-12-22T00:00:00Z", "스킬 테스트")],
+    );
+    env.write_session_lines(
+        "sess-title-plain",
+        &[user_line(0, "2026-12-22T00:00:00Z", "스킬 테스트")],
+    );
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+    storage
+        .conn()
+        .execute(
+            "UPDATE sessions SET title = '스킬 정리' WHERE session_id = 'sess-title-ko'",
+            [],
+        )
+        .unwrap();
+    storage
+        .conn()
+        .execute(
+            "UPDATE sessions SET title = '일반 세션' WHERE session_id = 'sess-title-plain'",
+            [],
+        )
+        .unwrap();
+
+    // Failed FTS branch ("skill nonmatch_xyz") must NOT leak BM25 into "skill and 스킬"
+    let leak = storage
+        .search_with_meta(&SearchQuery {
+            query: "skill nonmatch_xyz OR 스킬".into(),
+            session_ids: Some(vec!["sess-leak".into()]),
+            max_per_session: None,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!leak.relaxed_or);
+    assert_eq!(leak.hits.len(), 2);
+    assert!(
+        (leak.hits[0].score - leak.hits[1].score).abs() < 1e-9,
+        "failed FTS branch leaked BM25: {:?}",
+        leak.hits
+            .iter()
+            .map(|h| (h.event_id, h.score))
+            .collect::<Vec<_>>()
+    );
+
+    // Mixed branch ("db lock") requires both "db" and "lock"
+    let mixed = storage
+        .search_with_meta(&SearchQuery {
+            query: "db lock OR 스킬".into(),
+            session_ids: Some(vec!["sess-leak".into()]),
+            max_per_session: None,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!mixed.relaxed_or);
+    assert_eq!(mixed.hits.len(), 3);
+    assert!(mixed.hits.iter().all(|h| !h.snippet.contains("lock alone")));
+
+    // Symmetric title boost applies to non-first OR branches ("스킬 정리" > "일반 세션")
+    let titled = storage
+        .search_with_meta(&SearchQuery {
+            query: "skill OR 스킬".into(),
+            session_ids: Some(vec!["sess-title-ko".into(), "sess-title-plain".into()]),
+            max_per_session: None,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(titled.hits.len(), 2);
+    assert_eq!(titled.hits[0].session_id, "sess-title-ko");
+    assert!(titled.hits[0].score > titled.hits[1].score);
+}

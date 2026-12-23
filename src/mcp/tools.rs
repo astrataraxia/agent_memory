@@ -4,12 +4,12 @@ use crate::domain::{
     TOOL_GET_EVENT_DETAIL, TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_QUERY_SQL,
     TOOL_SEARCH_MEMORY,
 };
-use crate::ingest;
 use crate::mcp::format::{
     format_context_compact, format_detail_compact, format_details_batch_compact,
     format_search_compact, format_sessions_compact, format_sql_compact, frame_untrusted,
     BatchDetailItem, SyncStatus,
 };
+use crate::service::{merge_session_filters, ContextRequest, DetailRequest, MemoryService};
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -84,13 +84,13 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "search_memory",
-            "description": "Step 1: Search past local agent conversations and raw event logs using SQLite FTS5 (native Korean trigram + short-token fallback). Supports quoted phrases, -term negation, and automatic OR fallback when multi-term AND returns 0 hits. Returns a compact index with event IDs and ~Nt token estimates; follow up with get_session_context or get_event_detail.",
+            "description": "Step 1: Search past local agent conversations and raw event logs using SQLite FTS5 (native Korean trigram + short-token fallback). Supports quoted phrases, explicit uppercase OR branches, -term negation, and automatic OR fallback when multi-term AND returns 0 hits. Returns a compact index with event IDs and ~Nt token estimates; follow up with get_session_context or get_event_detail.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Keywords, quoted phrases, or -excluded terms (supports Korean, English, error messages, code identifiers)."
+                        "description": "Keywords, quoted phrases, explicit uppercase OR branches, or -excluded terms (supports Korean, English, error messages, code identifiers)."
                     },
                     "source_agent": {
                         "type": "string",
@@ -396,328 +396,250 @@ fn execute_tool(
     args: &Value,
     render_compact: bool,
 ) -> Result<ToolOutput> {
+    let caller = caller_agent_name();
+    let mut service = MemoryService::new(storage, cfg, &caller);
     let budget = Duration::from_millis(cfg.lazy_sync_budget_ms);
-    let sync_status = if coordinator.wait_if_running(budget) {
-        SyncStatus::InProgress(
-            "Startup background catch-up sync is still finishing; serving newest synced records from SQLite WAL.",
-        )
-    } else if coordinator.synced_within(SYNC_COOLDOWN) {
-        SyncStatus::SyncedRecently
-    } else {
-        match ingest::try_acquire_sync_lock(&cfg.db_path)? {
-            Some(_lock) => {
-                let adapters = ingest::default_adapters(cfg);
-                let report = ingest::sync_all(storage, &adapters, cfg, Some(budget))?;
-                coordinator.record_sync_now();
-                SyncStatus::Completed(report)
-            }
-            None => SyncStatus::InProgress(
-                "Another agent-memory process is currently syncing; serving newest committed records from SQLite WAL.",
-            ),
-        }
-    };
+    let sync_status = resolve_sync_status(&mut service, coordinator, budget)?;
 
     match name {
-        TOOL_SEARCH_MEMORY => {
-            let t0 = Instant::now();
-            let query_str = args
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("missing required string argument 'query'"))?;
-
-            let sort = match opt_str(args, "sort") {
-                None => SortOrder::Relevance,
-                Some(s) => s.parse::<SortOrder>()?,
-            };
-
-            let role = opt_str(args, "role")
-                .map(|s| s.parse::<Role>())
-                .transpose()?;
-            let event_type = opt_str(args, "event_type")
-                .map(|s| s.parse::<EventType>())
-                .transpose()?;
-
-            let session_ids = merge_session_filters(
-                opt_str(args, "session_id"),
-                opt_str_vec(args, "session_ids")?,
-            );
-            let q = SearchQuery {
-                query: query_str.to_string(),
-                source_agent: opt_str(args, "source_agent"),
-                project: opt_str(args, "project"),
-                boost_project: opt_str(args, "boost_project"),
-                session_ids,
-                role,
-                event_type,
-                date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
-                date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
-                include_subagents: opt_bool(args, "include_subagents", true)?,
-                max_per_session: match args.get("max_per_session").and_then(Value::as_u64) {
-                    Some(0) => None,
-                    Some(n) => Some(n as usize),
-                    None => Some(2),
-                },
-                sort,
-                offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-                limit: args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .unwrap_or(10),
-            };
-
-            let res = storage.search_with_meta(&q)?;
-            if cfg.usage_metrics {
-                let caller = caller_agent_name();
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_search_usage(
-                    &caller,
-                    TOOL_SEARCH_MEMORY,
-                    query_str,
-                    &res,
-                    elapsed_ms,
-                );
-            }
-            if render_compact {
-                Ok(ToolOutput::Compact(format_search_compact(
-                    &res.hits,
-                    res.relaxed_or,
-                    &sync_status,
-                )))
-            } else {
-                let payload = json!({
-                    "hits": res.hits,
-                    "count": res.hits.len(),
-                    "relaxed_or": res.relaxed_or,
-                    "sync": sync_status.to_json(),
-                });
-                Ok(ToolOutput::Json(payload))
-            }
-        }
-        TOOL_GET_SESSION_CONTEXT => {
-            let t0 = Instant::now();
-            let event_id = args
-                .get("event_id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| anyhow!("missing required integer argument 'event_id'"))?;
-            let before = args.get("before").and_then(Value::as_u64).unwrap_or(3) as usize;
-            let after = args.get("after").and_then(Value::as_u64).unwrap_or(3) as usize;
-            let max_chars = args
-                .get("max_chars")
-                .and_then(Value::as_u64)
-                .unwrap_or(8000) as usize;
-
-            let ctx = storage.get_session_context(event_id, before, after, max_chars)?;
-            if cfg.usage_metrics {
-                let caller = caller_agent_name();
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_followup_usage(
-                    &caller,
-                    TOOL_GET_SESSION_CONTEXT,
-                    &[event_id],
-                    ctx.events.len(),
-                    elapsed_ms,
-                );
-            }
-            if render_compact {
-                Ok(ToolOutput::Compact(format_context_compact(&ctx)))
-            } else {
-                Ok(ToolOutput::Json(serde_json::to_value(ctx)?))
-            }
-        }
-        TOOL_GET_EVENT_DETAIL => {
-            let t0 = Instant::now();
-            let ids = collect_event_ids(args)?;
-            let full = opt_bool(args, "full", false)?;
-            let redact = cfg.redact_secrets;
-
-            if ids.len() == 1 {
-                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8000) as usize;
-                let detail = storage.get_event_detail(
-                    ids[0],
-                    offset,
-                    limit,
-                    full,
-                    |file, byte_offset, line| {
-                        ingest::read_raw_content_from_source(file, byte_offset, line, redact)
-                    },
-                )?;
-                if cfg.usage_metrics {
-                    let caller = caller_agent_name();
-                    let elapsed_ms = t0.elapsed().as_millis() as u64;
-                    let _ = storage.record_followup_usage(
-                        &caller,
-                        TOOL_GET_EVENT_DETAIL,
-                        &ids,
-                        1,
-                        elapsed_ms,
-                    );
-                }
-                if render_compact {
-                    Ok(ToolOutput::Compact(format_detail_compact(&detail)))
-                } else {
-                    Ok(ToolOutput::Json(serde_json::to_value(detail)?))
-                }
-            } else {
-                let total_budget = args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(16_000)
-                    .clamp(1000, 64_000) as usize;
-                let per_item_limit = (total_budget / ids.len()).max(500);
-
-                let mut items = Vec::with_capacity(ids.len());
-                let mut found_count = 0usize;
-                for &id in &ids {
-                    if storage.get_event(id)?.is_none() {
-                        items.push(BatchDetailItem::NotFound(id));
-                    } else {
-                        let detail = storage.get_event_detail(
-                            id,
-                            0,
-                            per_item_limit,
-                            full,
-                            |file, byte_offset, line| {
-                                ingest::read_raw_content_from_source(
-                                    file,
-                                    byte_offset,
-                                    line,
-                                    redact,
-                                )
-                            },
-                        )?;
-                        found_count += 1;
-                        items.push(BatchDetailItem::Found(Box::new(detail)));
-                    }
-                }
-                if cfg.usage_metrics {
-                    let caller = caller_agent_name();
-                    let elapsed_ms = t0.elapsed().as_millis() as u64;
-                    let _ = storage.record_followup_usage(
-                        &caller,
-                        TOOL_GET_EVENT_DETAIL,
-                        &ids,
-                        found_count,
-                        elapsed_ms,
-                    );
-                }
-
-                if render_compact {
-                    Ok(ToolOutput::Compact(format_details_batch_compact(&items)))
-                } else {
-                    let json_items: Vec<Value> = items
-                        .into_iter()
-                        .map(|item| match item {
-                            BatchDetailItem::Found(detail) => {
-                                json!({"found": true, "detail": detail})
-                            }
-                            BatchDetailItem::NotFound(id) => {
-                                json!({"event_id": id, "found": false, "error": "not found"})
-                            }
-                        })
-                        .collect();
-                    let count = json_items.len();
-                    Ok(ToolOutput::Json(
-                        json!({"items": json_items, "count": count}),
-                    ))
-                }
-            }
-        }
+        TOOL_SEARCH_MEMORY => handle_search(&service, args, &sync_status, render_compact),
+        TOOL_GET_SESSION_CONTEXT => handle_session_context(&service, args, render_compact),
+        TOOL_GET_EVENT_DETAIL => handle_event_detail(&service, args, render_compact),
         TOOL_LIST_RECENT_SESSIONS => {
-            let t0 = Instant::now();
-            let session_ids = opt_str_vec(args, "session_ids")?;
-            let q = ListSessionsQuery {
-                project: opt_str(args, "project"),
-                source_agent: opt_str(args, "source_agent"),
-                session_ids: (!session_ids.is_empty()).then_some(session_ids),
-                date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
-                date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
-                include_subagents: opt_bool(args, "include_subagents", false)?,
-                offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
-            };
-
-            let sessions = storage.list_sessions(&q)?;
-            if cfg.usage_metrics {
-                let caller = caller_agent_name();
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_other_usage(
-                    &caller,
-                    TOOL_LIST_RECENT_SESSIONS,
-                    sessions.len(),
-                    elapsed_ms,
-                );
-            }
-            if render_compact {
-                Ok(ToolOutput::Compact(format_sessions_compact(
-                    &sessions,
-                    &sync_status,
-                )))
-            } else {
-                let payload = json!({
-                    "sessions": sessions,
-                    "count": sessions.len(),
-                    "sync": sync_status.to_json(),
-                });
-                Ok(ToolOutput::Json(payload))
-            }
+            handle_list_sessions(&service, args, &sync_status, render_compact)
         }
-        TOOL_QUERY_SQL => {
-            let t0 = Instant::now();
-            let sql = args
-                .get("sql")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("missing required string argument 'sql'"))?;
-            let opts = SqlQueryOptions {
-                max_rows: args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize,
-                timeout_ms: args
-                    .get("timeout_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(2_000),
-                ..Default::default()
-            };
-            let result = storage.query_sql(sql, &opts)?;
-            if cfg.usage_metrics {
-                let caller = caller_agent_name();
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let _ = storage.record_other_usage(
-                    &caller,
-                    TOOL_QUERY_SQL,
-                    result.row_count,
-                    elapsed_ms,
-                );
-            }
-            if render_compact {
-                Ok(ToolOutput::Compact(format_sql_compact(
-                    &result,
-                    &sync_status,
-                )))
-            } else {
-                let payload = json!({
-                    "columns": result.columns,
-                    "rows": result.rows,
-                    "row_count": result.row_count,
-                    "truncated": result.truncated,
-                    "elapsed_ms": result.elapsed_ms,
-                    "sync": sync_status.to_json(),
-                });
-                Ok(ToolOutput::Json(payload))
-            }
-        }
+        TOOL_QUERY_SQL => handle_query_sql(&service, args, &sync_status, render_compact),
         other => Err(anyhow!("unknown tool '{}'", other)),
     }
 }
 
-fn merge_session_filters(single: Option<String>, list: Vec<String>) -> Option<Vec<String>> {
-    match (single, list.is_empty()) {
-        (Some(s), true) => Some(vec![s]),
-        (Some(s), false) => {
-            let intersected: Vec<String> = list.into_iter().filter(|id| id == &s).collect();
-            Some(intersected)
+fn resolve_sync_status(
+    service: &mut MemoryService<'_>,
+    coordinator: &SyncCoordinator,
+    budget: Duration,
+) -> Result<SyncStatus> {
+    if coordinator.wait_if_running(budget) {
+        return Ok(SyncStatus::InProgress(
+            "Startup background catch-up sync is still finishing; serving newest synced records from SQLite WAL.",
+        ));
+    }
+    if coordinator.synced_within(SYNC_COOLDOWN) {
+        return Ok(SyncStatus::SyncedRecently);
+    }
+    match service.lazy_sync()? {
+        Some(report) => {
+            coordinator.record_sync_now();
+            Ok(SyncStatus::Completed(report))
         }
-        (None, false) => Some(list),
-        (None, true) => None,
+        None => Ok(SyncStatus::InProgress(
+            "Another agent-memory process is currently syncing; serving newest committed records from SQLite WAL.",
+        )),
+    }
+}
+
+fn handle_search(
+    service: &MemoryService<'_>,
+    args: &Value,
+    sync_status: &SyncStatus,
+    render_compact: bool,
+) -> Result<ToolOutput> {
+    let query_str = args
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required string argument 'query'"))?;
+    let sort = match opt_str(args, "sort") {
+        None => SortOrder::Relevance,
+        Some(s) => s.parse::<SortOrder>()?,
+    };
+    let role = opt_str(args, "role")
+        .map(|s| s.parse::<Role>())
+        .transpose()?;
+    let event_type = opt_str(args, "event_type")
+        .map(|s| s.parse::<EventType>())
+        .transpose()?;
+    let session_ids = merge_session_filters(
+        opt_str(args, "session_id"),
+        opt_str_vec(args, "session_ids")?,
+    );
+    let q = SearchQuery {
+        query: query_str.to_string(),
+        source_agent: opt_str(args, "source_agent"),
+        project: opt_str(args, "project"),
+        boost_project: opt_str(args, "boost_project"),
+        session_ids,
+        role,
+        event_type,
+        date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
+        date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
+        include_subagents: opt_bool(args, "include_subagents", true)?,
+        max_per_session: match args.get("max_per_session").and_then(Value::as_u64) {
+            Some(0) => None,
+            Some(n) => Some(n as usize),
+            None => Some(2),
+        },
+        sort,
+        offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+        limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
+    };
+
+    let res = service.search(TOOL_SEARCH_MEMORY, &q)?;
+    if render_compact {
+        Ok(ToolOutput::Compact(format_search_compact(
+            &res.hits,
+            res.relaxed_or,
+            sync_status,
+        )))
+    } else {
+        Ok(ToolOutput::Json(json!({
+            "hits": res.hits,
+            "count": res.hits.len(),
+            "relaxed_or": res.relaxed_or,
+            "sync": sync_status.to_json(),
+        })))
+    }
+}
+
+fn handle_session_context(
+    service: &MemoryService<'_>,
+    args: &Value,
+    render_compact: bool,
+) -> Result<ToolOutput> {
+    let event_id = args
+        .get("event_id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow!("missing required integer argument 'event_id'"))?;
+    let req = ContextRequest {
+        event_id,
+        before: args.get("before").and_then(Value::as_u64).unwrap_or(3) as usize,
+        after: args.get("after").and_then(Value::as_u64).unwrap_or(3) as usize,
+        max_chars: args
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .unwrap_or(8000) as usize,
+    };
+
+    let ctx = service.session_context(TOOL_GET_SESSION_CONTEXT, req)?;
+    if render_compact {
+        Ok(ToolOutput::Compact(format_context_compact(&ctx)))
+    } else {
+        Ok(ToolOutput::Json(serde_json::to_value(ctx)?))
+    }
+}
+
+fn handle_event_detail(
+    service: &MemoryService<'_>,
+    args: &Value,
+    render_compact: bool,
+) -> Result<ToolOutput> {
+    let ids = collect_event_ids(args)?;
+    let full = opt_bool(args, "full", false)?;
+
+    if ids.len() == 1 {
+        let req = DetailRequest {
+            event_id: ids[0],
+            offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+            limit: args.get("limit").and_then(Value::as_u64).unwrap_or(8000) as usize,
+            full,
+        };
+        let detail = service.event_detail(TOOL_GET_EVENT_DETAIL, req)?;
+        return if render_compact {
+            Ok(ToolOutput::Compact(format_detail_compact(&detail)))
+        } else {
+            Ok(ToolOutput::Json(serde_json::to_value(detail)?))
+        };
+    }
+
+    let total_budget = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(16_000)
+        .clamp(1000, 64_000) as usize;
+    let items = service.event_details_batch(TOOL_GET_EVENT_DETAIL, &ids, total_budget, full)?;
+    if render_compact {
+        Ok(ToolOutput::Compact(format_details_batch_compact(&items)))
+    } else {
+        let json_items: Vec<Value> = items
+            .into_iter()
+            .map(|item| match item {
+                BatchDetailItem::Found(detail) => json!({"found": true, "detail": detail}),
+                BatchDetailItem::NotFound(id) => {
+                    json!({"event_id": id, "found": false, "error": "not found"})
+                }
+            })
+            .collect();
+        let count = json_items.len();
+        Ok(ToolOutput::Json(
+            json!({"items": json_items, "count": count}),
+        ))
+    }
+}
+
+fn handle_list_sessions(
+    service: &MemoryService<'_>,
+    args: &Value,
+    sync_status: &SyncStatus,
+    render_compact: bool,
+) -> Result<ToolOutput> {
+    let session_ids = opt_str_vec(args, "session_ids")?;
+    let q = ListSessionsQuery {
+        project: opt_str(args, "project"),
+        source_agent: opt_str(args, "source_agent"),
+        session_ids: (!session_ids.is_empty()).then_some(session_ids),
+        date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
+        date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
+        include_subagents: opt_bool(args, "include_subagents", false)?,
+        offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+        limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
+    };
+
+    let sessions = service.list_sessions(TOOL_LIST_RECENT_SESSIONS, &q)?;
+    if render_compact {
+        Ok(ToolOutput::Compact(format_sessions_compact(
+            &sessions,
+            sync_status,
+        )))
+    } else {
+        Ok(ToolOutput::Json(json!({
+            "sessions": sessions,
+            "count": sessions.len(),
+            "sync": sync_status.to_json(),
+        })))
+    }
+}
+
+fn handle_query_sql(
+    service: &MemoryService<'_>,
+    args: &Value,
+    sync_status: &SyncStatus,
+    render_compact: bool,
+) -> Result<ToolOutput> {
+    let sql = args
+        .get("sql")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required string argument 'sql'"))?;
+    let opts = SqlQueryOptions {
+        max_rows: args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize,
+        timeout_ms: args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(2_000),
+        ..Default::default()
+    };
+    let result = service.query_sql(TOOL_QUERY_SQL, sql, &opts)?;
+    if render_compact {
+        Ok(ToolOutput::Compact(format_sql_compact(
+            &result,
+            sync_status,
+        )))
+    } else {
+        Ok(ToolOutput::Json(json!({
+            "columns": result.columns,
+            "rows": result.rows,
+            "row_count": result.row_count,
+            "truncated": result.truncated,
+            "elapsed_ms": result.elapsed_ms,
+            "sync": sync_status.to_json(),
+        })))
     }
 }
 

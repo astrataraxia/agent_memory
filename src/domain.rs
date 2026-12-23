@@ -314,6 +314,11 @@ pub struct SearchResult {
     pub candidates: Vec<UsageCandidateFeature>,
 }
 
+pub enum BatchDetailItem {
+    Found(Box<EventDetailResult>),
+    NotFound(i64),
+}
+
 pub fn estimate_tokens(content_size_bytes: i64) -> i64 {
     ((content_size_bytes.max(0) + 3) / 4).max(1)
 }

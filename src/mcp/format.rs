@@ -45,10 +45,7 @@ impl SyncStatus {
     }
 }
 
-pub enum BatchDetailItem {
-    Found(Box<EventDetailResult>),
-    NotFound(i64),
-}
+pub use crate::domain::BatchDetailItem;
 
 pub fn generate_nonce() -> String {
     let mut hasher = RandomState::new().build_hasher();

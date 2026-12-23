@@ -15,7 +15,7 @@ description: 로컬 에이전트 원본 대화 로그(SQLite FTS5 + 읽기 전�
    - 현재 프로젝트 우선순위 상승: `boost_project: "<project_name>"`
    - 특정 에이전트/역할/타입 필터: `source_agent`, `role`, `event_type` (`message`, `thinking`, `tool_call`, `tool_result`)
    - 기간/세션 제한 및 페이지네이션: `date_from`/`date_to` (`from_date`/`to_date`), `session_id`, `session_ids`, `offset`, `limit`
-   - 제외어/구문 검색: `"정확한 구문"`, `-제외단어`
+   - 제외어/구문/OR 검색: `"정확한 구문"`, `A OR B`, `-제외단어`
 2. **문맥 확인 (`get_session_context`)** — 선택한 `event_id` 앞뒤 대화 흐름 확인 (`before`, `after`, `max_chars`)
 3. **상세 조회 (`get_event_detail`)** — 꼭 필요한 ID만 `event_ids: [...]`로 배치 조회
    - DB에서 16KB 이상 잘린 `tool_result` 원본이 필요할 때만 `full: true` 사용

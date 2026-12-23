@@ -35,8 +35,9 @@ impl Storage {
         let (hits, candidates) = self.execute_search(q, &parsed, false)?;
 
         let total_positive = parsed.positive_fts.len() + parsed.positive_short.len();
-        let can_relax = (parsed.positive_fts.len() >= 2 && parsed.positive_short.is_empty())
-            || total_positive >= 3;
+        let can_relax = parsed.or_branches.is_empty()
+            && ((parsed.positive_fts.len() >= 2 && parsed.positive_short.is_empty())
+                || total_positive >= 3);
 
         if hits.is_empty() && can_relax {
             let (mut fallback_hits, mut fallback_cands) = self.execute_search(q, &parsed, true)?;
@@ -49,6 +50,7 @@ impl Storage {
                     positive_short: parsed.positive_short.clone(),
                     negatives: parsed.negatives.clone(),
                     all_positive: parsed.all_positive.clone(),
+                    or_branches: Vec::new(),
                 };
                 (fallback_hits, fallback_cands) = self.execute_search(q, &short_only, true)?;
             }
@@ -86,20 +88,13 @@ impl Storage {
             }
         }
 
-        let mut base_sql = String::new();
+        let plan = MatchPlan::from_parsed(parsed, relax_or);
+        let use_fts = plan.fts_match().is_some();
         let mut cte_prefix = String::new();
+        let mut base_sql = String::new();
         let mut bind_values: Vec<Value> = Vec::new();
-        let use_fts = !parsed.positive_fts.is_empty();
 
-        if use_fts {
-            let fts_joiner = if relax_or { " OR " } else { " " };
-            let fts_match = parsed
-                .positive_fts
-                .iter()
-                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-                .collect::<Vec<_>>()
-                .join(fts_joiner);
-
+        if let Some(fts_match) = plan.fts_match() {
             cte_prefix.push_str(
                 "fts_matches AS MATERIALIZED (
                     SELECT rowid, bm25(events_fts) AS raw_bm25
@@ -114,46 +109,32 @@ impl Storage {
                         e.content AS raw_content,
                         e.content_size,
                         e.truncated,
-                        ((ABS(fts_matches.raw_bm25) / (1.0 + ABS(fts_matches.raw_bm25)) + 0.05)
+                        ((COALESCE(ABS(fts_matches.raw_bm25), 0.0) / (1.0 + COALESCE(ABS(fts_matches.raw_bm25), 0.0)) + 0.05)
                          * CASE WHEN e.event_type = 'message' AND e.role IN ('user', 'assistant') THEN 1.35 ELSE 1.0 END
                          * (1.0 + 0.35 / (1.0 + MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) / 30.0))",
             );
-            bind_values.push(Value::Text(fts_match));
-
-            if let Some(first_tok) = parsed.all_positive.first() {
-                base_sql.push_str(
-                    " * CASE WHEN INSTR(LOWER(COALESCE(s.title, '')), LOWER(?)) > 0 THEN 1.2 ELSE 1.0 END",
-                );
-                bind_values.push(Value::Text(first_tok.clone()));
-            }
-
-            if q.project.as_deref().is_none_or(|p| p.trim().is_empty()) {
-                if let Some(boost_proj) =
-                    q.boost_project.as_deref().filter(|s| !s.trim().is_empty())
-                {
-                    let norm_boost = normalize_cross_os_path(boost_proj);
-                    if !norm_boost.is_empty() {
-                        base_sql.push_str(
-                            " * CASE WHEN LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\' THEN 1.5 ELSE 1.0 END",
-                        );
-                        bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_boost))));
-                    }
-                }
-            }
-
+            bind_values.push(Value::Text(fts_match.to_string()));
+            append_title_boost(&mut base_sql, &mut bind_values, parsed);
+            append_project_boost(&mut base_sql, &mut bind_values, q);
             if relax_or {
                 base_sql.push_str(" * 0.5");
             }
-
-            base_sql.push_str(
+            let join_clause = if matches!(plan, MatchPlan::HybridOr { .. }) {
+                "FROM events e
+                 LEFT JOIN fts_matches ON fts_matches.rowid = e.id"
+            } else {
+                "FROM fts_matches
+                 JOIN events e ON e.id = fts_matches.rowid"
+            };
+            base_sql.push_str(&format!(
                 ") AS score,
                  ABS(fts_matches.raw_bm25) AS raw_bm25,
                  MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) AS age_days
-                 FROM fts_matches
-                 JOIN events e ON e.id = fts_matches.rowid
+                 {}
                  JOIN sessions s ON s.session_id = e.session_id
                  WHERE 1=1",
-            );
+                join_clause
+            ));
         } else {
             base_sql.push_str(
                 "SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
@@ -171,45 +152,12 @@ impl Storage {
             );
         }
 
-        if !relax_or {
-            for short_tok in &parsed.positive_short {
-                base_sql.push_str(" AND LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
-                bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
-            }
-        } else if !parsed.positive_short.is_empty() && !use_fts {
-            base_sql.push_str(" AND (");
-            for (idx, short_tok) in parsed.positive_short.iter().enumerate() {
-                if idx > 0 {
-                    base_sql.push_str(" OR ");
-                }
-                base_sql.push_str("LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
-                bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
-            }
-            base_sql.push(')');
-        }
-
-        for neg_tok in &parsed.negatives {
-            base_sql.push_str(" AND LOWER(e.content) NOT LIKE LOWER(?) ESCAPE '\\'");
-            bind_values.push(Value::Text(format!("%{}%", escape_like(neg_tok))));
-        }
-
-        if let Some(agent) = q.source_agent.as_deref().filter(|s| !s.is_empty()) {
-            base_sql.push_str(" AND s.source_agent = ?");
-            bind_values.push(Value::Text(agent.to_string()));
-        }
-
-        if let Some(project) = q.project.as_deref().filter(|s| !s.is_empty()) {
-            let norm_proj = normalize_cross_os_path(project);
-            if !norm_proj.is_empty() {
-                base_sql
-                    .push_str(" AND LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\'");
-                bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_proj))));
-            }
-        }
-
-        if !q.include_subagents {
-            base_sql.push_str(" AND s.session_kind = 'user'");
-        }
+        append_plan_filters(
+            &mut base_sql,
+            &mut bind_values,
+            &plan,
+            &parsed.positive_short,
+        );
 
         let filtered_session_ids: Vec<&str> = q
             .session_ids
@@ -219,89 +167,32 @@ impl Storage {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect();
-        if !filtered_session_ids.is_empty() {
-            base_sql.push_str(" AND e.session_id IN (");
-            for (idx, sid) in filtered_session_ids.iter().enumerate() {
-                if idx > 0 {
-                    base_sql.push_str(", ");
-                }
-                base_sql.push('?');
-                bind_values.push(Value::Text((*sid).to_string()));
-            }
-            base_sql.push(')');
-        }
-
-        if let Some(role) = q.role {
-            base_sql.push_str(" AND e.role = ?");
-            bind_values.push(Value::Text(role.as_str().to_string()));
-        }
-
-        if let Some(event_type) = q.event_type {
-            base_sql.push_str(" AND e.event_type = ?");
-            bind_values.push(Value::Text(event_type.as_str().to_string()));
-        }
-
-        if let Some(date_from) = q.date_from.as_deref().filter(|s| !s.is_empty()) {
-            base_sql.push_str(" AND e.timestamp >= ?");
-            bind_values.push(Value::Text(date_from.to_string()));
-        }
-
-        if let Some(date_to) = q.date_to.as_deref().filter(|s| !s.is_empty()) {
-            base_sql.push_str(" AND e.timestamp <= ?");
-            bind_values.push(Value::Text(inclusive_date_upper_bound(date_to)));
-        }
+        append_common_filters(
+            &mut base_sql,
+            &mut bind_values,
+            q,
+            &parsed.negatives,
+            &filtered_session_ids,
+        );
 
         let order_clause = match (use_fts, q.sort) {
             (true, SortOrder::Relevance) => "score DESC, timestamp DESC, id DESC",
             _ => "timestamp DESC, id DESC",
         };
-
-        let single_session_scope = filtered_session_ids.len() == 1;
-        let per_session_cap = if single_session_scope {
+        let per_session_cap = if filtered_session_ids.len() == 1 {
             None
         } else {
             q.max_per_session.filter(|&n| n > 0)
         };
-
-        let sql = if let Some(cap) = per_session_cap {
-            let mut s = String::from("WITH ");
-            if !cte_prefix.is_empty() {
-                s.push_str(&cte_prefix);
-                s.push_str(", ");
-            }
-            s.push_str("base AS (");
-            s.push_str(&base_sql);
-            s.push_str(
-                "), ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ",
-            );
-            s.push_str(order_clause);
-            s.push_str(
-                ") AS rn FROM base) SELECT id, session_id, source_agent, session_kind, parent_session_id,
-                 title, project_path, timestamp, role, event_type, tool_name, raw_content,
-                 content_size, truncated, score, raw_bm25, age_days
-                 FROM ranked WHERE rn <= ? ORDER BY ",
-            );
-            s.push_str(order_clause);
-            s.push_str(" LIMIT ? OFFSET ?");
-            bind_values.push(Value::Integer(i64::try_from(cap).unwrap_or(i64::MAX)));
-            bind_values.push(Value::Integer(limit as i64));
-            bind_values.push(Value::Integer(offset_i64));
-            s
-        } else {
-            let mut s = String::new();
-            if !cte_prefix.is_empty() {
-                s.push_str("WITH ");
-                s.push_str(&cte_prefix);
-                s.push(' ');
-            }
-            s.push_str(&base_sql);
-            s.push_str(" ORDER BY ");
-            s.push_str(order_clause);
-            s.push_str(" LIMIT ? OFFSET ?");
-            bind_values.push(Value::Integer(limit as i64));
-            bind_values.push(Value::Integer(offset_i64));
-            s
-        };
+        let sql = wrap_with_window_and_paging(
+            &cte_prefix,
+            &base_sql,
+            order_clause,
+            per_session_cap,
+            limit,
+            offset_i64,
+            &mut bind_values,
+        );
 
         let target_project = q
             .project
@@ -315,55 +206,7 @@ impl Storage {
         let mut stmt = self.conn().prepare(&sql)?;
         let pairs = stmt
             .query_map(params_from_iter(bind_values.iter()), |row| {
-                let raw_content: String = row.get(11)?;
-                let kind_str: String = row.get(3)?;
-                let role_str: String = row.get(8)?;
-                let event_type_str: String = row.get(9)?;
-                let project_path: Option<String> = row.get(6)?;
-                let project_match = target_project
-                    .as_deref()
-                    .zip(project_path.as_deref())
-                    .is_some_and(|(target, actual)| {
-                        normalize_cross_os_path(actual)
-                            .to_ascii_lowercase()
-                            .contains(target)
-                    });
-                let snippet = build_excerpt(&raw_content, &parsed.all_positive, 260);
-                let event_id: i64 = row.get(0)?;
-                let role: Role = parse_db_enum(8, role_str)?;
-                let event_type: EventType = parse_db_enum(9, event_type_str)?;
-                let score: f64 = row.get(14)?;
-                let bm25: Option<f64> = row.get(15)?;
-                let age_days: Option<f64> = row.get(16)?;
-
-                let hit = SearchHit {
-                    event_id,
-                    session_id: row.get(1)?,
-                    source_agent: row.get(2)?,
-                    session_kind: kind_str.parse().unwrap_or(SessionKind::User),
-                    parent_session_id: row.get(4)?,
-                    session_title: row.get(5)?,
-                    project_path,
-                    timestamp: row.get(7)?,
-                    role,
-                    event_type,
-                    tool_name: row.get(10)?,
-                    snippet,
-                    content_size: row.get(12)?,
-                    truncated: row.get::<_, i64>(13)? != 0,
-                    score,
-                };
-                let candidate = UsageCandidateFeature {
-                    event_id,
-                    rank: 0,
-                    score,
-                    bm25,
-                    role,
-                    event_type,
-                    age_days,
-                    project_match,
-                };
-                Ok((hit, candidate))
+                map_search_row(row, &parsed.all_positive, target_project.as_deref())
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -785,16 +628,71 @@ fn map_context_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEvent> {
     })
 }
 
+#[derive(Debug, Default, Clone)]
+struct QueryBranch {
+    fts: Vec<String>,
+    short: Vec<String>,
+}
+
+impl QueryBranch {
+    fn is_empty(&self) -> bool {
+        self.fts.is_empty() && self.short.is_empty()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ParsedQuery {
     positive_fts: Vec<String>,
     positive_short: Vec<String>,
     negatives: Vec<String>,
     all_positive: Vec<String>,
+    or_branches: Vec<QueryBranch>,
+}
+
+struct RawToken {
+    val: String,
+    is_neg: bool,
+    literal: String,
+    is_quoted: bool,
+}
+
+fn push_raw_token(
+    raw_tokens: &mut Vec<RawToken>,
+    current: &mut String,
+    token_quoted: &mut bool,
+    token_negated: &mut bool,
+) {
+    let trimmed = current.trim().to_string();
+    if !trimmed.is_empty() {
+        if !*token_quoted && !*token_negated && trimmed.starts_with('-') && trimmed.len() > 1 {
+            let body = trimmed[1..].to_string();
+            raw_tokens.push(RawToken {
+                val: body,
+                is_neg: true,
+                literal: trimmed,
+                is_quoted: false,
+            });
+        } else {
+            let literal = if *token_negated {
+                format!("-{}", trimmed)
+            } else {
+                trimmed.clone()
+            };
+            raw_tokens.push(RawToken {
+                val: trimmed,
+                is_neg: *token_negated,
+                literal,
+                is_quoted: *token_quoted,
+            });
+        }
+    }
+    current.clear();
+    *token_quoted = false;
+    *token_negated = false;
 }
 
 fn parse_query(input: &str) -> ParsedQuery {
-    let mut raw_tokens: Vec<(String, bool, String)> = Vec::new();
+    let mut raw_tokens: Vec<RawToken> = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
     let mut token_quoted = false;
@@ -822,7 +720,12 @@ fn parse_query(input: &str) -> ParsedQuery {
                         } else {
                             trimmed.clone()
                         };
-                        raw_tokens.push((trimmed, token_negated, literal));
+                        raw_tokens.push(RawToken {
+                            val: trimmed,
+                            is_neg: token_negated,
+                            literal,
+                            is_quoted: true,
+                        });
                     }
                     current.clear();
                     token_quoted = false;
@@ -830,80 +733,479 @@ fn parse_query(input: &str) -> ParsedQuery {
                 }
             }
             c if c.is_whitespace() && !in_quotes => {
-                let trimmed = current.trim().to_string();
-                if !trimmed.is_empty() {
-                    if !token_quoted
-                        && !token_negated
-                        && trimmed.starts_with('-')
-                        && trimmed.len() > 1
-                    {
-                        let body = trimmed[1..].to_string();
-                        raw_tokens.push((body, true, trimmed));
-                    } else {
-                        let literal = if token_negated {
-                            format!("-{}", trimmed)
-                        } else {
-                            trimmed.clone()
-                        };
-                        raw_tokens.push((trimmed, token_negated, literal));
-                    }
-                }
-                current.clear();
-                token_quoted = false;
-                token_negated = false;
+                push_raw_token(
+                    &mut raw_tokens,
+                    &mut current,
+                    &mut token_quoted,
+                    &mut token_negated,
+                );
             }
             _ => current.push(ch),
         }
     }
 
-    let trimmed = current.trim().to_string();
-    if !trimmed.is_empty() {
-        if !token_quoted && !token_negated && trimmed.starts_with('-') && trimmed.len() > 1 {
-            let body = trimmed[1..].to_string();
-            raw_tokens.push((body, true, trimmed));
-        } else {
-            let literal = if token_negated {
-                format!("-{}", trimmed)
-            } else {
-                trimmed.clone()
-            };
-            raw_tokens.push((trimmed, token_negated, literal));
-        }
-    }
+    push_raw_token(
+        &mut raw_tokens,
+        &mut current,
+        &mut token_quoted,
+        &mut token_negated,
+    );
 
+    build_parsed_query(raw_tokens)
+}
+
+fn build_parsed_query(raw_tokens: Vec<RawToken>) -> ParsedQuery {
     let mut parsed = ParsedQuery::default();
     let mut neg_literals = Vec::new();
+    let mut branches: Vec<QueryBranch> = vec![QueryBranch::default()];
+    let mut saw_or = false;
 
-    for (val, is_neg, literal) in raw_tokens {
-        if is_neg {
-            parsed.negatives.push(val);
-            neg_literals.push(literal);
-        } else {
-            push_positive_token(&mut parsed, val);
+    for tok in raw_tokens {
+        if tok.is_neg {
+            parsed.negatives.push(tok.val);
+            neg_literals.push(tok.literal);
+            continue;
+        }
+        if !tok.is_quoted && tok.val == "OR" {
+            saw_or = true;
+            if branches.last().is_some_and(|b| !b.is_empty()) {
+                branches.push(QueryBranch::default());
+            }
+            continue;
+        }
+        if let Some(branch) = branches.last_mut() {
+            push_positive_token(&mut parsed, branch, tok.val);
         }
     }
 
-    if parsed.positive_fts.is_empty()
-        && parsed.positive_short.is_empty()
-        && !neg_literals.is_empty()
-    {
-        parsed.negatives.clear();
-        for lit in neg_literals {
-            push_positive_token(&mut parsed, lit);
+    if parsed.positive_fts.is_empty() && parsed.positive_short.is_empty() {
+        if !neg_literals.is_empty() {
+            parsed.negatives.clear();
+            let mut single = QueryBranch::default();
+            for lit in neg_literals {
+                push_positive_token(&mut parsed, &mut single, lit);
+            }
+        } else if saw_or {
+            let mut single = QueryBranch::default();
+            push_positive_token(&mut parsed, &mut single, "OR".to_string());
         }
+        return parsed;
+    }
+
+    branches.retain(|b| !b.is_empty());
+    if saw_or && branches.len() >= 2 {
+        parsed.or_branches = branches;
     }
 
     parsed
 }
 
-fn push_positive_token(parsed: &mut ParsedQuery, tok: String) {
+enum MatchPlan<'a> {
+    FtsOnly {
+        fts_match: String,
+    },
+    HybridAnd {
+        fts_match: String,
+        shorts: &'a [String],
+    },
+    HybridOr {
+        fts_match: String,
+        branches: &'a [QueryBranch],
+    },
+    ShortOnly {
+        branches: &'a [QueryBranch],
+        relax_or: bool,
+    },
+}
+
+impl<'a> MatchPlan<'a> {
+    fn from_parsed(parsed: &'a ParsedQuery, relax_or: bool) -> Self {
+        if parsed.positive_fts.is_empty() {
+            return Self::ShortOnly {
+                branches: &parsed.or_branches,
+                relax_or,
+            };
+        }
+        if !parsed.or_branches.is_empty() {
+            let fts_match = build_fts_or_match(&parsed.or_branches);
+            if parsed.positive_short.is_empty() {
+                return Self::FtsOnly { fts_match };
+            }
+            return Self::HybridOr {
+                fts_match,
+                branches: &parsed.or_branches,
+            };
+        }
+        let joiner = if relax_or { " OR " } else { " " };
+        let fts_match = parsed
+            .positive_fts
+            .iter()
+            .map(|t| format_fts_phrase(t))
+            .collect::<Vec<_>>()
+            .join(joiner);
+        if relax_or || parsed.positive_short.is_empty() {
+            Self::FtsOnly { fts_match }
+        } else {
+            Self::HybridAnd {
+                fts_match,
+                shorts: &parsed.positive_short,
+            }
+        }
+    }
+
+    fn fts_match(&self) -> Option<&str> {
+        match self {
+            Self::FtsOnly { fts_match }
+            | Self::HybridAnd { fts_match, .. }
+            | Self::HybridOr { fts_match, .. } => Some(fts_match.as_str()),
+            Self::ShortOnly { .. } => None,
+        }
+    }
+}
+
+fn append_title_boost(base_sql: &mut String, bind_values: &mut Vec<Value>, parsed: &ParsedQuery) {
+    if parsed.or_branches.is_empty() {
+        if let Some(first_tok) = parsed.all_positive.first() {
+            base_sql.push_str(
+                " * CASE WHEN INSTR(LOWER(COALESCE(s.title, '')), LOWER(?)) > 0 THEN 1.2 ELSE 1.0 END",
+            );
+            bind_values.push(Value::Text(first_tok.clone()));
+        }
+        return;
+    }
+
+    let mut seen: Vec<&str> = Vec::new();
+    for tok in &parsed.all_positive {
+        if !seen.iter().any(|prev| prev.eq_ignore_ascii_case(tok)) {
+            seen.push(tok.as_str());
+            if seen.len() == 8 {
+                break;
+            }
+        }
+    }
+    if seen.is_empty() {
+        return;
+    }
+    base_sql.push_str(" * CASE WHEN (");
+    for (idx, tok) in seen.iter().enumerate() {
+        if idx > 0 {
+            base_sql.push_str(" OR ");
+        }
+        base_sql.push_str("INSTR(LOWER(COALESCE(s.title, '')), LOWER(?)) > 0");
+        bind_values.push(Value::Text((*tok).to_string()));
+    }
+    base_sql.push_str(") THEN 1.2 ELSE 1.0 END");
+}
+
+fn append_project_boost(base_sql: &mut String, bind_values: &mut Vec<Value>, q: &SearchQuery) {
+    if q.project.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return;
+    }
+    if let Some(boost_proj) = q.boost_project.as_deref().filter(|s| !s.trim().is_empty()) {
+        let norm_boost = normalize_cross_os_path(boost_proj);
+        if !norm_boost.is_empty() {
+            base_sql.push_str(
+                " * CASE WHEN LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\' THEN 1.5 ELSE 1.0 END",
+            );
+            bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_boost))));
+        }
+    }
+}
+
+fn append_plan_filters(
+    base_sql: &mut String,
+    bind_values: &mut Vec<Value>,
+    plan: &MatchPlan<'_>,
+    positive_short: &[String],
+) {
+    match plan {
+        MatchPlan::FtsOnly { .. } => {}
+        MatchPlan::HybridAnd { shorts, .. } => {
+            for short_tok in *shorts {
+                base_sql.push_str(" AND LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+            }
+        }
+        MatchPlan::HybridOr { branches, .. } => {
+            append_or_branch_filters(base_sql, bind_values, branches, true);
+        }
+        MatchPlan::ShortOnly { branches, relax_or } => {
+            if !branches.is_empty() {
+                append_or_branch_filters(base_sql, bind_values, branches, false);
+            } else if !relax_or {
+                for short_tok in positive_short {
+                    base_sql.push_str(" AND LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                    bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+                }
+            } else if !positive_short.is_empty() {
+                base_sql.push_str(" AND (");
+                for (idx, short_tok) in positive_short.iter().enumerate() {
+                    if idx > 0 {
+                        base_sql.push_str(" OR ");
+                    }
+                    base_sql.push_str("LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                    bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+                }
+                base_sql.push(')');
+            }
+        }
+    }
+}
+
+fn append_common_filters(
+    base_sql: &mut String,
+    bind_values: &mut Vec<Value>,
+    q: &SearchQuery,
+    negatives: &[String],
+    filtered_session_ids: &[&str],
+) {
+    for neg_tok in negatives {
+        base_sql.push_str(" AND LOWER(e.content) NOT LIKE LOWER(?) ESCAPE '\\'");
+        bind_values.push(Value::Text(format!("%{}%", escape_like(neg_tok))));
+    }
+    if let Some(agent) = q.source_agent.as_deref().filter(|s| !s.is_empty()) {
+        base_sql.push_str(" AND s.source_agent = ?");
+        bind_values.push(Value::Text(agent.to_string()));
+    }
+    if let Some(project) = q.project.as_deref().filter(|s| !s.is_empty()) {
+        let norm_proj = normalize_cross_os_path(project);
+        if !norm_proj.is_empty() {
+            base_sql.push_str(" AND LOWER(COALESCE(s.project_path, '')) LIKE LOWER(?) ESCAPE '\\'");
+            bind_values.push(Value::Text(format!("%{}%", escape_like(&norm_proj))));
+        }
+    }
+    if !q.include_subagents {
+        base_sql.push_str(" AND s.session_kind = 'user'");
+    }
+    if !filtered_session_ids.is_empty() {
+        base_sql.push_str(" AND e.session_id IN (");
+        for (idx, sid) in filtered_session_ids.iter().enumerate() {
+            if idx > 0 {
+                base_sql.push_str(", ");
+            }
+            base_sql.push('?');
+            bind_values.push(Value::Text((*sid).to_string()));
+        }
+        base_sql.push(')');
+    }
+    if let Some(role) = q.role {
+        base_sql.push_str(" AND e.role = ?");
+        bind_values.push(Value::Text(role.as_str().to_string()));
+    }
+    if let Some(event_type) = q.event_type {
+        base_sql.push_str(" AND e.event_type = ?");
+        bind_values.push(Value::Text(event_type.as_str().to_string()));
+    }
+    if let Some(date_from) = q.date_from.as_deref().filter(|s| !s.is_empty()) {
+        base_sql.push_str(" AND e.timestamp >= ?");
+        bind_values.push(Value::Text(date_from.to_string()));
+    }
+    if let Some(date_to) = q.date_to.as_deref().filter(|s| !s.is_empty()) {
+        base_sql.push_str(" AND e.timestamp <= ?");
+        bind_values.push(Value::Text(inclusive_date_upper_bound(date_to)));
+    }
+}
+
+fn wrap_with_window_and_paging(
+    cte_prefix: &str,
+    base_sql: &str,
+    order_clause: &str,
+    per_session_cap: Option<usize>,
+    limit: usize,
+    offset_i64: i64,
+    bind_values: &mut Vec<Value>,
+) -> String {
+    let mut s = String::new();
+    if !cte_prefix.is_empty() {
+        s.push_str("WITH ");
+        s.push_str(cte_prefix);
+        s.push_str(if per_session_cap.is_some() { ", " } else { " " });
+    } else if per_session_cap.is_some() {
+        s.push_str("WITH ");
+    }
+
+    if let Some(cap) = per_session_cap {
+        s.push_str("base AS (");
+        s.push_str(base_sql);
+        s.push_str("), ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ");
+        s.push_str(order_clause);
+        s.push_str(
+            ") AS rn FROM base) SELECT id, session_id, source_agent, session_kind, parent_session_id,
+             title, project_path, timestamp, role, event_type, tool_name, raw_content,
+             content_size, truncated, score, raw_bm25, age_days
+             FROM ranked WHERE rn <= ? ORDER BY ",
+        );
+        s.push_str(order_clause);
+        s.push_str(" LIMIT ? OFFSET ?");
+        bind_values.push(Value::Integer(i64::try_from(cap).unwrap_or(i64::MAX)));
+    } else {
+        s.push_str(base_sql);
+        s.push_str(" ORDER BY ");
+        s.push_str(order_clause);
+        s.push_str(" LIMIT ? OFFSET ?");
+    }
+    bind_values.push(Value::Integer(limit as i64));
+    bind_values.push(Value::Integer(offset_i64));
+    s
+}
+
+fn map_search_row(
+    row: &rusqlite::Row<'_>,
+    all_positive: &[String],
+    target_project: Option<&str>,
+) -> rusqlite::Result<(SearchHit, UsageCandidateFeature)> {
+    let raw_content: String = row.get(11)?;
+    let kind_str: String = row.get(3)?;
+    let role_str: String = row.get(8)?;
+    let event_type_str: String = row.get(9)?;
+    let project_path: Option<String> = row.get(6)?;
+    let project_match =
+        target_project
+            .zip(project_path.as_deref())
+            .is_some_and(|(target, actual)| {
+                normalize_cross_os_path(actual)
+                    .to_ascii_lowercase()
+                    .contains(target)
+            });
+    let snippet = build_excerpt(&raw_content, all_positive, 260);
+    let event_id: i64 = row.get(0)?;
+    let role: Role = parse_db_enum(8, role_str)?;
+    let event_type: EventType = parse_db_enum(9, event_type_str)?;
+    let score: f64 = row.get(14)?;
+    let bm25: Option<f64> = row.get(15)?;
+    let age_days: Option<f64> = row.get(16)?;
+
+    let hit = SearchHit {
+        event_id,
+        session_id: row.get(1)?,
+        source_agent: row.get(2)?,
+        session_kind: kind_str.parse().unwrap_or(SessionKind::User),
+        parent_session_id: row.get(4)?,
+        session_title: row.get(5)?,
+        project_path,
+        timestamp: row.get(7)?,
+        role,
+        event_type,
+        tool_name: row.get(10)?,
+        snippet,
+        content_size: row.get(12)?,
+        truncated: row.get::<_, i64>(13)? != 0,
+        score,
+    };
+    let candidate = UsageCandidateFeature {
+        event_id,
+        rank: 0,
+        score,
+        bm25,
+        role,
+        event_type,
+        age_days,
+        project_match,
+    };
+    Ok((hit, candidate))
+}
+
+fn push_positive_token(parsed: &mut ParsedQuery, branch: &mut QueryBranch, tok: String) {
     if tok.chars().count() >= 3 {
         parsed.all_positive.push(tok.clone());
-        parsed.positive_fts.push(tok);
+        parsed.positive_fts.push(tok.clone());
+        branch.fts.push(tok);
     } else if !tok.is_empty() {
         parsed.all_positive.push(tok.clone());
-        parsed.positive_short.push(tok);
+        parsed.positive_short.push(tok.clone());
+        branch.short.push(tok);
     }
+}
+
+fn format_fts_phrase(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+fn build_fts_or_match(branches: &[QueryBranch]) -> String {
+    branches
+        .iter()
+        .filter(|b| !b.fts.is_empty())
+        .map(|b| {
+            if b.fts.len() == 1 {
+                format_fts_phrase(&b.fts[0])
+            } else {
+                let inner = b
+                    .fts
+                    .iter()
+                    .map(|t| format_fts_phrase(t))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("({})", inner)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn append_or_branch_filters(
+    base_sql: &mut String,
+    bind_values: &mut Vec<Value>,
+    branches: &[QueryBranch],
+    has_fts_cte: bool,
+) {
+    let has_mixed_branch = branches
+        .iter()
+        .any(|b| !b.fts.is_empty() && !b.short.is_empty());
+
+    base_sql.push_str(" AND (");
+    let mut emitted_any = false;
+    if has_fts_cte && !has_mixed_branch {
+        if branches.iter().any(|b| !b.fts.is_empty()) {
+            base_sql.push_str("fts_matches.rowid IS NOT NULL");
+            emitted_any = true;
+        }
+        for branch in branches.iter().filter(|b| b.fts.is_empty()) {
+            if emitted_any {
+                base_sql.push_str(" OR ");
+            }
+            base_sql.push('(');
+            for (s_idx, short_tok) in branch.short.iter().enumerate() {
+                if s_idx > 0 {
+                    base_sql.push_str(" AND ");
+                }
+                base_sql.push_str("LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+                bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+            }
+            base_sql.push(')');
+            emitted_any = true;
+        }
+        base_sql.push(')');
+        return;
+    }
+
+    for (b_idx, branch) in branches.iter().enumerate() {
+        if b_idx > 0 {
+            base_sql.push_str(" OR ");
+        }
+        base_sql.push('(');
+        let mut first_cond = true;
+        if !branch.fts.is_empty() {
+            let branch_match = branch
+                .fts
+                .iter()
+                .map(|t| format_fts_phrase(t))
+                .collect::<Vec<_>>()
+                .join(" ");
+            base_sql.push_str("e.id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?)");
+            bind_values.push(Value::Text(branch_match));
+            first_cond = false;
+        }
+        for short_tok in &branch.short {
+            if !first_cond {
+                base_sql.push_str(" AND ");
+            }
+            base_sql.push_str("LOWER(e.content) LIKE LOWER(?) ESCAPE '\\'");
+            bind_values.push(Value::Text(format!("%{}%", escape_like(short_tok))));
+            first_cond = false;
+        }
+        base_sql.push(')');
+    }
+    base_sql.push(')');
 }
 
 fn escape_like(s: &str) -> String {
