@@ -21,7 +21,7 @@ description: 로컬 에이전트 원본 대화 로그(SQLite FTS5 + 읽기 전�
    - DB에서 16KB 이상 잘린 `tool_result` 원본이 필요할 때만 `full: true` 사용
 4. **집계·복합 탐색 (`query_sql`)** — 단일 읽기 전용 SQLite 쿼리(`SELECT`/`WITH`/`EXPLAIN SELECT`)로 집계, 타임라인 슬라이싱, FTS5 조인을 직접 실행
    - 주요 테이블: `sessions`, `events`, `events_fts` (`rowid = events.id`), `usage_log`
-   - 쓰기/DDL/`PRAGMA`/`ATTACH`/다중 문장은 차단되며 행 수(`max_rows`, 기본 100, 최대 500)와 타임아웃(`timeout_ms`, 기본 2000ms)이 강제됩니다.
+   - SQLite authorizer·읽기 전용 연결로 쓰기/DDL/`PRAGMA`/`pragma_*`/`ATTACH`/다중 문장을 차단하며, 행 수(`max_rows`, 기본 100, 최대 500)와 타임아웃(`timeout_ms`, 기본 2000ms)이 강제됩니다.
 
 최근 세션 목록만 볼 때는 `list_recent_sessions(project?, source_agent?, session_ids?, date_from?, date_to?, offset?, limit?)`를 사용하세요.
 
@@ -50,7 +50,7 @@ agent-memory context 42 --before 3 --after 3
 agent-memory detail 42 --full
 agent-memory sessions --limit 10 --from 2026-12-01 --include-subagents
 
-# 사용량·검색 품질(follow-up MRR) · 리포트 · DB 관리
+# 사용량·호출자별 검색 품질(follow-up MRR) · 리포트 · DB 관리
 agent-memory usage --since 7d
 agent-memory report --out agent-memory-report.html
 agent-memory stats
