@@ -68,5 +68,23 @@ Aligns the codebase with the closed-loop raw-log philosophy described in *The bi
 - Retention policy (per project/agent), auto-prune derived data.
 - Optional DB encryption (SQLCipher) and explicit export/import for moving between machines.
 
+### Next Milestone Backlog (Deferred from v1.0.1 Audit)
+Items intentionally deferred to dedicated follow-up milestones due to schema versioning, ranking evaluation, product policy, or corpus validation requirements:
+
+1. **Schema `v6` migration bundle (`src/storage/mod.rs`)**
+   - Wrap any future non-idempotent migrations in explicit transactions (`BEGIN ... PRAGMA user_version = N; COMMIT`).
+   - Extend `idx_events_timestamp` to `(timestamp DESC, id DESC)` so recent-sort queries avoid temp B-tree tie-break sorting.
+   - Reject databases with `user_version > SCHEMA_VERSION` instead of silently skipping migrations.
+2. **Search ranking evaluation — symmetric title boost (`src/storage/query.rs`)**
+   - Evaluate extending title boost on non-OR multi-term queries from the first token only to up to `MAX_TITLE_BOOST_TERMS` tokens (matching explicit OR), gated on `tests/eval_search.rs` Recall@1 / MRR benchmarks.
+3. **Secret redaction Rule 15 tuning with dedicated corpus (`src/ingest/redact.rs`)**
+   - Build a false-positive / false-negative corpus before refining generic assignment redaction (reducing code false positives such as `let password = config.password;` while supporting quoted values containing `()` or leading `$` without introducing secret leaks).
+4. **Usage follow-up cross-agent linking policy (`src/storage/usage.rs`)**
+   - Decide product policy on whether `find_recent_matching_search` should link follow-ups across different `caller_agent` values (e.g., MCP search followed by CLI detail) or scope strictly to matching `caller_agent`.
+5. **OpenCode same-millisecond in-place edit detection (`src/ingest/opencode.rs`)**
+   - If same-ms in-place part content mutations are observed in practice, include `SUM(LENGTH(data))` in the OpenCode cursor's `file_size` fingerprint (triggers a one-time idempotent resync of existing OpenCode cursors).
+6. **Zero-copy `Cow<'_, str>` ingest text pipeline (`src/text.rs`, `src/ingest/truncate.rs`, `src/ingest/mod.rs`)**
+   - Chain `normalize_newlines` → `strip_base64_noise` → `maybe_redact` via `Cow<'_, str>` to eliminate remaining intermediate `String` copies on clean events if ingest profiling justifies the API churn.
+
 ## Non-goals
 Cloud sync service, replacing raw logs with summaries, open-loop automatic fact-extraction/pre-classification pipelines, premature vector-DB/embedding layers, becoming a general agent framework.
