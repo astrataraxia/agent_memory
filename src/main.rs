@@ -2,10 +2,15 @@ use agent_memory::config::Config;
 use agent_memory::domain::{
     EventType, ListSessionsQuery, Role, SearchQuery, SessionKind, SortOrder, SqlQueryOptions,
     CLI_TOOL_CONTEXT, CLI_TOOL_DETAIL, CLI_TOOL_SEARCH, CLI_TOOL_SESSIONS, CLI_TOOL_SQL,
+    DEFAULT_CONTEXT_AFTER, DEFAULT_CONTEXT_BEFORE, DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_DETAIL_LIMIT,
+    DEFAULT_MAX_PER_SESSION, DEFAULT_SEARCH_LIMIT, DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS,
 };
 use agent_memory::ingest;
 use agent_memory::mcp;
-use agent_memory::report::{build_report, render_html, ReportOptions};
+use agent_memory::report::{
+    build_report, render_html, ReportOptions, DEFAULT_REPORT_QUERY_LIMIT,
+    DEFAULT_REPORT_SESSION_LIMIT, DEFAULT_REPORT_SINCE,
+};
 use agent_memory::service::{merge_session_filters, ContextRequest, DetailRequest, MemoryService};
 use agent_memory::storage::Storage;
 use agent_memory::text::short_id;
@@ -102,7 +107,7 @@ struct SearchArgs {
     /// Search query (Korean, English, code identifiers, error messages)
     query: String,
 
-    #[arg(short, long, default_value_t = 10)]
+    #[arg(short, long, default_value_t = DEFAULT_SEARCH_LIMIT)]
     limit: usize,
 
     #[arg(long)]
@@ -135,7 +140,7 @@ struct SearchArgs {
     no_subagents: bool,
 
     /// Max hits per session when searching across all sessions (0 for unlimited)
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = DEFAULT_MAX_PER_SESSION)]
     max_per_session: usize,
 
     /// Sort by most recent timestamp instead of BM25 relevance
@@ -155,13 +160,13 @@ struct SearchArgs {
 struct ContextArgs {
     event_id: i64,
 
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = DEFAULT_CONTEXT_BEFORE)]
     before: usize,
 
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = DEFAULT_CONTEXT_AFTER)]
     after: usize,
 
-    #[arg(long, default_value_t = 8000)]
+    #[arg(long, default_value_t = DEFAULT_CONTEXT_MAX_CHARS)]
     max_chars: usize,
 }
 
@@ -172,7 +177,7 @@ struct DetailArgs {
     #[arg(long, default_value_t = 0)]
     offset: usize,
 
-    #[arg(long, default_value_t = 8000)]
+    #[arg(long, default_value_t = DEFAULT_DETAIL_LIMIT)]
     limit: usize,
 
     /// Attempt to load full untruncated content from original transcript file
@@ -219,11 +224,11 @@ struct SqlArgs {
     query: String,
 
     /// Maximum rows to return (max 500)
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = DEFAULT_SQL_MAX_ROWS)]
     max_rows: usize,
 
     /// Timeout in milliseconds (50..=10000)
-    #[arg(long, default_value_t = 2000)]
+    #[arg(long, default_value_t = DEFAULT_SQL_TIMEOUT_MS)]
     timeout_ms: u64,
 
     /// Skip automatic lazy sync before executing SQL
@@ -238,15 +243,15 @@ struct ReportArgs {
     out: PathBuf,
 
     /// Relative time window for usage metrics (e.g. 30d, 7d, 24h, or all)
-    #[arg(long, default_value = "30d")]
+    #[arg(long, default_value = DEFAULT_REPORT_SINCE)]
     since: String,
 
     /// Max sessions to embed in the report
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = DEFAULT_REPORT_SESSION_LIMIT)]
     session_limit: usize,
 
     /// Max top/zero-result/recent usage queries to embed
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = DEFAULT_REPORT_QUERY_LIMIT)]
     query_limit: usize,
 
     /// Include internal subagent sessions in the sessions table
@@ -307,7 +312,7 @@ fn cmd_sync(cfg: &Config, json: bool, budget_ms: Option<u64>, force: bool) -> Re
     )?;
     if force {
         storage.optimize_fts(true)?;
-    } else if report.events_inserted >= 200 || report.files_synced >= 5 {
+    } else if report.should_optimize_fts() {
         storage.optimize_fts(false)?;
     }
 

@@ -4,18 +4,19 @@ use std::sync::LazyLock;
 
 const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
 const REDACTED_GITHUB_TOKEN: &str = "[REDACTED_GITHUB_TOKEN]";
+const REDACTED_AUTH_TOKEN: &str = "$1$2[REDACTED_TOKEN]$3";
 
 const RULE_SPECS: &[(&str, &str)] = &[
     (
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n(?:[ \t]*(?:(?:Proc-Type|DEK-Info):[^\r\n]*|[A-Za-z0-9+/=]*)[ \t]*\r?\n)*[ \t]*|[ \t]+[A-Za-z0-9+/=]{16,}[ \t]+)-----END [A-Z0-9 ]*PRIVATE KEY-----",
         REDACTED_PRIVATE_KEY,
     ),
     (
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=]{16,})+",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[ \t]*(?:(?:\r?\n[ \t]*(?:Proc-Type|DEK-Info):[^\r\n]*)+(?:\r?\n[ \t]*)?)?(?:\r?\n[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*)+",
         REDACTED_PRIVATE_KEY,
     ),
     (
-        r#"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://[^:\s/@]+:)([^@\s'"`]+)(@)"#,
+        r#"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://[^:\s/@]*:)([^@\s'"`]+)(@)"#,
         "${1}[REDACTED]${3}",
     ),
     (
@@ -59,8 +60,12 @@ const RULE_SPECS: &[(&str, &str)] = &[
         "[REDACTED_SLACK_TOKEN]",
     ),
     (
-        r"(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]{24,}([^A-Za-z0-9._~+/=-]|$)",
-        "$1$2[REDACTED_TOKEN]$3",
+        r"(?i)\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]{24,}([^A-Za-z0-9._~+/=-]|$)",
+        REDACTED_AUTH_TOKEN,
+    ),
+    (
+        r"(?i)\b(Basic)(\s+)[A-Za-z0-9+/=-]{24,}([^A-Za-z0-9._~+/=-]|$)",
+        REDACTED_AUTH_TOKEN,
     ),
     (
         r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
@@ -250,5 +255,74 @@ mod tests {
             redact_secrets("password=redis://user:pass(word)@host"),
             "password=[REDACTED]"
         );
+    }
+
+    #[test]
+    fn redacts_empty_username_credentialed_urls() {
+        let input = "REDIS_URL=redis://:secret123@127.0.0.1:6379/0";
+        assert_eq!(
+            redact_secrets(input),
+            "REDIS_URL=redis://:[REDACTED]@127.0.0.1:6379/0"
+        );
+        let plain = "REDIS_URL=redis://127.0.0.1:6379/0";
+        assert_eq!(redact_secrets(plain), plain);
+    }
+
+    #[test]
+    fn basic_auth_avoids_snake_case_false_positives_while_redacting_base64() {
+        let prose = "basic authentication_handler_impl";
+        assert_eq!(redact_secrets(prose), prose);
+
+        let dotted = "basic authentication.handler.implementation";
+        assert_eq!(redact_secrets(dotted), dotted);
+
+        let real = "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Njc4OTA=";
+        assert_eq!(redact_secrets(real), "Authorization: Basic [REDACTED_TOKEN]");
+
+        let bearer = "Authorization: Bearer abcdef123456.ghijkl789012_mnopqr";
+        assert_eq!(
+            redact_secrets(bearer),
+            "Authorization: Bearer [REDACTED_TOKEN]"
+        );
+    }
+
+    #[test]
+    fn pem_preserves_prose_between_doc_header_and_real_key_and_redacts_encrypted_pem() {
+        let with_doc_prose = concat!(
+            "Doc note: PEM headers start with -----BEGIN PRIVATE KEY-----\n",
+            "This middle prose explains key rotation and must stay intact.\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEowIBAAKCAQEAnFakeKeyBody1234567890\n",
+            "-----END PRIVATE KEY-----\n"
+        );
+        let out = redact_secrets(with_doc_prose);
+        assert!(
+            out.contains("This middle prose explains key rotation and must stay intact."),
+            "{}",
+            out
+        );
+        assert!(out.contains("[REDACTED_PRIVATE_KEY]"), "{}", out);
+        assert!(!out.contains("MIIEowIBAAKCAQEAnFakeKeyBody1234567890"));
+
+        let encrypted_pem = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n",
+            "\n",
+            "MIIEowIBAAKCAQEAnEncryptedKeyBody1234567890\n",
+            "-----END RSA PRIVATE KEY-----\n"
+        );
+        let out_enc = redact_secrets(encrypted_pem);
+        assert_eq!(out_enc, "[REDACTED_PRIVATE_KEY]\n");
+
+        let truncated_encrypted = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n",
+            "\n",
+            "MIIEowIBAAKCAQEAnTruncatedEncryptedKeyBody\n"
+        );
+        let out_trunc = redact_secrets(truncated_encrypted);
+        assert_eq!(out_trunc, "[REDACTED_PRIVATE_KEY]\n");
     }
 }

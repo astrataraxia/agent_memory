@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: i32 = 5;
 const DEFAULT_EXCLUDE_REASON: &str = "user_deleted";
+pub const IN_MEMORY_DB_PATH: &str = ":memory:";
+pub(crate) const SQLITE_IN_CHUNK_SIZE: usize = 500;
 
 enum DbBacking {
     InMemory,
@@ -70,7 +72,7 @@ impl Storage {
 
     pub fn db_path(&self) -> &Path {
         match &self.backing {
-            DbBacking::InMemory => Path::new(":memory:"),
+            DbBacking::InMemory => Path::new(IN_MEMORY_DB_PATH),
             DbBacking::File(path) => path.as_path(),
         }
     }
@@ -361,6 +363,23 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     )
     .with_context(|| format!("failed to add column {}.{}", table, column))?;
     Ok(())
+}
+
+pub(crate) fn parse_db_enum<T>(raw: &str, col_idx: usize) -> rusqlite::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    raw.parse::<T>().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            col_idx,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            )),
+        )
+    })
 }
 
 pub fn unix_now_string() -> String {

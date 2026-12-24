@@ -1,9 +1,11 @@
 use crate::domain::{
     ContextEvent, EventDetailResult, EventRow, EventType, ListSessionsQuery, Role, SearchHit,
     SearchQuery, SearchResult, SessionContextResult, SessionKind, SessionSummary, SortOrder,
-    UsageCandidateFeature, TOOL_GET_EVENT_DETAIL,
+    UsageCandidateFeature, DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_DETAIL_LIMIT, DEFAULT_SEARCH_LIMIT,
+    DEFAULT_SESSIONS_LIMIT, MAX_CONTEXT_CHARS, MAX_CONTEXT_WINDOW, MAX_DETAIL_LIMIT,
+    MAX_SEARCH_LIMIT, MAX_SESSIONS_LIMIT, MIN_CONTEXT_CHARS, TOOL_GET_EVENT_DETAIL,
 };
-use crate::storage::Storage;
+use crate::storage::{parse_db_enum, Storage, SQLITE_IN_CHUNK_SIZE};
 use crate::text::{normalize_cross_os_path, sanitize_single_line};
 use anyhow::{anyhow, Result};
 use rusqlite::types::Value;
@@ -12,22 +14,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::str::FromStr;
 
-const DEFAULT_SEARCH_LIMIT: usize = 10;
-const MAX_SEARCH_LIMIT: usize = 50;
-const MAX_CONTEXT_WINDOW: usize = 30;
-const DEFAULT_CONTEXT_CHARS: usize = 8_000;
-const MIN_CONTEXT_CHARS: usize = 500;
-const MAX_CONTEXT_CHARS: usize = 32_000;
 const MIN_CONTEXT_NON_ANCHOR_CHARS: usize = 80;
 const MAX_CONTEXT_NON_ANCHOR_CHARS: usize = 2_500;
-const DEFAULT_DETAIL_LIMIT: usize = 8_000;
-const MAX_DETAIL_LIMIT: usize = 64_000;
-const DEFAULT_SESSIONS_LIMIT: usize = 10;
-const MAX_SESSIONS_LIMIT: usize = 100;
 const SNIPPET_MAX_CHARS: usize = 260;
 const FTS_TRIGRAM_MIN_CHARS: usize = 3;
 const MAX_TITLE_BOOST_TERMS: usize = 8;
-const SQLITE_IN_CHUNK_SIZE: usize = 500;
 
 const EVENT_SELECT_COLUMNS: &str = "e.id, e.session_id, s.source_agent, e.external_id, e.seq, e.timestamp,
                         e.role, e.event_type, e.tool_name, e.content, e.content_size,
@@ -155,12 +146,9 @@ fn get_str_ref<'a>(row: &'a rusqlite::Row<'_>, col_idx: usize) -> rusqlite::Resu
 
 fn get_db_enum<T: FromStr>(row: &rusqlite::Row<'_>, col_idx: usize) -> rusqlite::Result<T>
 where
-    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
+    T::Err: std::fmt::Display,
 {
-    let raw = get_str_ref(row, col_idx)?;
-    raw.parse::<T>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(col_idx, rusqlite::types::Type::Text, err.into())
-    })
+    parse_db_enum(get_str_ref(row, col_idx)?, col_idx)
 }
 
 impl Storage {
@@ -169,24 +157,28 @@ impl Storage {
     }
 
     pub fn search_with_meta(&self, q: &SearchQuery) -> Result<SearchResult> {
-        if q.session_ids.as_deref().is_some_and(|s| s.is_empty()) {
+        let filtered_session_ids = normalize_session_ids(q.session_ids.as_deref());
+        if filtered_session_ids.as_deref().is_some_and(|s| s.is_empty()) {
             return Ok(SearchResult {
                 hits: Vec::new(),
                 relaxed_or: false,
                 candidates: Vec::new(),
             });
         }
+        let session_id_filter = filtered_session_ids.as_deref().unwrap_or(&[]);
 
         let parsed = parse_query(&q.query);
-        let (hits, candidates) = self.execute_search(q, &parsed, false)?;
+        let (hits, candidates) = self.execute_search(q, &parsed, false, session_id_filter)?;
 
         let total_positive = parsed.positive_fts.len() + parsed.positive_short.len();
-        let can_relax = parsed.or_branches.is_empty()
+        let can_relax = q.offset == 0
+            && parsed.or_branches.is_empty()
             && ((parsed.positive_fts.len() >= 2 && parsed.positive_short.is_empty())
                 || total_positive >= 3);
 
         if hits.is_empty() && can_relax {
-            let (mut fallback_hits, mut fallback_cands) = self.execute_search(q, &parsed, true)?;
+            let (mut fallback_hits, mut fallback_cands) =
+                self.execute_search(q, &parsed, true, session_id_filter)?;
             if fallback_hits.is_empty()
                 && !parsed.positive_fts.is_empty()
                 && !parsed.positive_short.is_empty()
@@ -198,7 +190,8 @@ impl Storage {
                     all_positive: parsed.all_positive.clone(),
                     or_branches: Vec::new(),
                 };
-                (fallback_hits, fallback_cands) = self.execute_search(q, &short_only, true)?;
+                (fallback_hits, fallback_cands) =
+                    self.execute_search(q, &short_only, true, session_id_filter)?;
             }
             let relaxed_or = !fallback_hits.is_empty();
             return Ok(SearchResult {
@@ -220,6 +213,7 @@ impl Storage {
         q: &SearchQuery,
         parsed: &ParsedQuery,
         relax_or: bool,
+        filtered_session_ids: &[&str],
     ) -> Result<(Vec<SearchHit>, Vec<UsageCandidateFeature>)> {
         let limit = if q.limit == 0 {
             DEFAULT_SEARCH_LIMIT
@@ -228,24 +222,14 @@ impl Storage {
         };
         let offset_i64 = i64::try_from(q.offset).unwrap_or(i64::MAX);
 
-        if q.session_ids.as_deref().is_some_and(|s| s.is_empty()) {
-            return Ok((Vec::new(), Vec::new()));
-        }
-
         let plan = MatchPlan::from_parsed(parsed, relax_or);
         let use_fts = plan.fts_match().is_some();
         let mut cte_prefix = String::new();
         let mut base_sql = String::new();
         let mut bind_values: Vec<Value> = Vec::new();
 
-        if let Some(fts_match) = plan.fts_match() {
-            cte_prefix.push_str(
-                "fts_matches AS MATERIALIZED (
-                    SELECT rowid, bm25(events_fts) AS raw_bm25
-                    FROM events_fts
-                    WHERE events_fts MATCH ?
-                 )",
-            );
+        if use_fts {
+            append_fts_matches_cte(&mut cte_prefix, &mut bind_values, &plan);
             base_sql.push_str(SEARCH_SELECT_PREFIX);
             base_sql.push_str(
                 "
@@ -253,7 +237,6 @@ impl Storage {
                          * CASE WHEN e.event_type = 'message' AND e.role IN ('user', 'assistant') THEN 1.35 ELSE 1.0 END
                          * (1.0 + 0.35 / (1.0 + MAX(0.0, COALESCE(julianday('now') - julianday(e.timestamp), 30.0)) / 30.0))",
             );
-            bind_values.push(Value::Text(fts_match.to_string()));
             append_title_boost(&mut base_sql, &mut bind_values, parsed);
             append_project_boost(&mut base_sql, &mut bind_values, q);
             if relax_or {
@@ -303,13 +286,12 @@ impl Storage {
             &parsed.positive_short,
         );
 
-        let filtered_session_ids = normalize_session_ids(q.session_ids.as_deref());
         append_common_filters(
             &mut base_sql,
             &mut bind_values,
             q,
             &parsed.negatives,
-            &filtered_session_ids,
+            filtered_session_ids,
         );
 
         let order_clause = match (use_fts, q.sort) {
@@ -478,7 +460,7 @@ impl Storage {
         raw_events.extend(after_events);
 
         let budget = if max_chars == 0 {
-            DEFAULT_CONTEXT_CHARS
+            DEFAULT_CONTEXT_MAX_CHARS
         } else {
             max_chars.clamp(MIN_CONTEXT_CHARS, MAX_CONTEXT_CHARS)
         };
@@ -576,6 +558,12 @@ impl Storage {
     }
 
     pub fn list_sessions(&self, q: &ListSessionsQuery) -> Result<Vec<SessionSummary>> {
+        let filtered_session_ids = normalize_session_ids(q.session_ids.as_deref());
+        if filtered_session_ids.as_deref().is_some_and(|s| s.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let session_id_filter = filtered_session_ids.as_deref().unwrap_or(&[]);
+
         let cap = if q.limit == 0 {
             DEFAULT_SESSIONS_LIMIT
         } else {
@@ -607,12 +595,11 @@ impl Storage {
                 bind_values.push(Value::Text(like_contains_pattern(&norm_proj)));
             }
         }
-        let filtered_session_ids = normalize_session_ids(q.session_ids.as_deref());
         append_session_id_in_filter(
             &mut sql,
             &mut bind_values,
             "s.session_id",
-            &filtered_session_ids,
+            session_id_filter,
         );
         if let Some(date_from) = q.date_from.as_deref().filter(|s| !s.is_empty()) {
             sql.push_str(" AND s.updated_at >= ?");
@@ -667,16 +654,16 @@ fn map_session_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary
     })
 }
 
-fn normalize_session_ids(session_ids: Option<&[String]>) -> Vec<&str> {
-    let mut ids: Vec<&str> = session_ids
-        .unwrap_or(&[])
+fn normalize_session_ids(session_ids: Option<&[String]>) -> Option<Vec<&str>> {
+    let raw = session_ids?;
+    let mut ids: Vec<&str> = raw
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    ids
+    Some(ids)
 }
 
 fn append_session_id_in_filter(
@@ -1248,68 +1235,113 @@ fn build_fts_or_match(branches: &[QueryBranch]) -> String {
         .join(" OR ")
 }
 
+fn append_fts_matches_cte(
+    cte_prefix: &mut String,
+    bind_values: &mut Vec<Value>,
+    plan: &MatchPlan<'_>,
+) {
+    let Some(fts_match) = plan.fts_match() else {
+        return;
+    };
+    bind_values.push(Value::Text(fts_match.to_string()));
+
+    if let MatchPlan::HybridOr { branches, .. } = plan {
+        let has_mixed_branch = branches
+            .iter()
+            .any(|b| !b.fts.is_empty() && !b.short.is_empty());
+        if has_mixed_branch {
+            // Restrict fts_matches to rows that satisfy at least one FTS-bearing branch
+            // (both its FTS terms and paired short tokens) so a failed mixed branch cannot
+            // leak BM25 score into rows matched only by a short-only OR branch.
+            cte_prefix.push_str(
+                "fts_matches AS MATERIALIZED (
+                    SELECT events_fts.rowid, bm25(events_fts) AS raw_bm25
+                    FROM events_fts
+                    CROSS JOIN events e ON e.id = events_fts.rowid
+                    WHERE events_fts MATCH ?
+                      AND (",
+            );
+            let fts_branch_count = branches.iter().filter(|b| !b.fts.is_empty()).count();
+            if fts_branch_count == 1 {
+                if let Some(branch) = branches.iter().find(|b| !b.fts.is_empty()) {
+                    for (idx, short_tok) in branch.short.iter().enumerate() {
+                        if idx > 0 {
+                            cte_prefix.push_str(" AND ");
+                        }
+                        cte_prefix.push_str(LIKE_CONTENT_CLAUSE);
+                        bind_values.push(Value::Text(like_contains_pattern(short_tok)));
+                    }
+                }
+            } else {
+                for (b_idx, branch) in branches.iter().filter(|b| !b.fts.is_empty()).enumerate() {
+                    if b_idx > 0 {
+                        cte_prefix.push_str(" OR ");
+                    }
+                    cte_prefix.push('(');
+                    let branch_match = branch
+                        .fts
+                        .iter()
+                        .map(|t| format_fts_phrase(t))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    cte_prefix.push_str(
+                        "e.id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?)",
+                    );
+                    bind_values.push(Value::Text(branch_match));
+                    for short_tok in &branch.short {
+                        cte_prefix.push_str(" AND ");
+                        cte_prefix.push_str(LIKE_CONTENT_CLAUSE);
+                        bind_values.push(Value::Text(like_contains_pattern(short_tok)));
+                    }
+                    cte_prefix.push(')');
+                }
+            }
+            cte_prefix.push_str("))");
+            return;
+        }
+    }
+
+    cte_prefix.push_str(
+        "fts_matches AS MATERIALIZED (
+            SELECT rowid, bm25(events_fts) AS raw_bm25
+            FROM events_fts
+            WHERE events_fts MATCH ?
+         )",
+    );
+}
+
 fn append_or_branch_filters(
     base_sql: &mut String,
     bind_values: &mut Vec<Value>,
     branches: &[QueryBranch],
     has_fts_cte: bool,
 ) {
-    let has_mixed_branch = branches
-        .iter()
-        .any(|b| !b.fts.is_empty() && !b.short.is_empty());
-
-    base_sql.push_str(" AND (");
-    let mut emitted_any = false;
-    if has_fts_cte && !has_mixed_branch {
-        if branches.iter().any(|b| !b.fts.is_empty()) {
-            base_sql.push_str("fts_matches.rowid IS NOT NULL");
-            emitted_any = true;
-        }
-        for branch in branches.iter().filter(|b| b.fts.is_empty()) {
-            if emitted_any {
-                base_sql.push_str(" OR ");
-            }
-            base_sql.push('(');
-            for (s_idx, short_tok) in branch.short.iter().enumerate() {
-                if s_idx > 0 {
-                    base_sql.push_str(" AND ");
-                }
-                base_sql.push_str(LIKE_CONTENT_CLAUSE);
-                bind_values.push(Value::Text(like_contains_pattern(short_tok)));
-            }
-            base_sql.push(')');
-            emitted_any = true;
-        }
-        base_sql.push(')');
+    let has_short_only = branches.iter().any(|b| b.fts.is_empty());
+    if has_fts_cte && !has_short_only {
+        // INNER JOIN fts_matches already enforced every FTS-bearing branch (including mixed ones).
         return;
     }
 
-    for (b_idx, branch) in branches.iter().enumerate() {
-        if b_idx > 0 {
+    base_sql.push_str(" AND (");
+    let mut emitted_any = false;
+    if has_fts_cte {
+        base_sql.push_str("fts_matches.rowid IS NOT NULL");
+        emitted_any = true;
+    }
+    for branch in branches.iter().filter(|b| b.fts.is_empty()) {
+        if emitted_any {
             base_sql.push_str(" OR ");
         }
         base_sql.push('(');
-        let mut first_cond = true;
-        if !branch.fts.is_empty() {
-            let branch_match = branch
-                .fts
-                .iter()
-                .map(|t| format_fts_phrase(t))
-                .collect::<Vec<_>>()
-                .join(" ");
-            base_sql.push_str("e.id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?)");
-            bind_values.push(Value::Text(branch_match));
-            first_cond = false;
-        }
-        for short_tok in &branch.short {
-            if !first_cond {
+        for (s_idx, short_tok) in branch.short.iter().enumerate() {
+            if s_idx > 0 {
                 base_sql.push_str(" AND ");
             }
             base_sql.push_str(LIKE_CONTENT_CLAUSE);
             bind_values.push(Value::Text(like_contains_pattern(short_tok)));
-            first_cond = false;
         }
         base_sql.push(')');
+        emitted_any = true;
     }
     base_sql.push(')');
 }
@@ -1990,5 +2022,269 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| !h.snippet.contains("lock alone")));
+    }
+
+    #[test]
+    fn search_with_nonzero_offset_does_not_relax_to_or() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let session = SessionRecord {
+            session_id: "sess-offset".into(),
+            source_agent: "antigravity".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: None,
+            title: Some("오프셋 완화 방지".into()),
+            started_at: "2026-12-07T00:00:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+        };
+        let events = vec![
+            EventInput {
+                session_id: "sess-offset".into(),
+                external_id: "off:0".into(),
+                seq: 0,
+                timestamp: "2026-12-07T00:00:00Z".into(),
+                role: Role::User,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: "alphaomega betagamma matched strictly".into(),
+                content_size: 37,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            },
+            EventInput {
+                session_id: "sess-offset".into(),
+                external_id: "off:1".into(),
+                seq: 1,
+                timestamp: "2026-12-07T00:01:00Z".into(),
+                role: Role::Assistant,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: "alphaomega alone without second term".into(),
+                content_size: 36,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            },
+        ];
+        storage.write_batch(Some(&session), &events, None).unwrap();
+
+        let page1 = storage
+            .search_with_meta(&SearchQuery {
+                query: "alphaomega betagamma".into(),
+                offset: 0,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page1.hits.len(), 1);
+        assert!(!page1.relaxed_or);
+
+        let page2 = storage
+            .search_with_meta(&SearchQuery {
+                query: "alphaomega betagamma".into(),
+                offset: 1,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(page2.hits.is_empty());
+        assert!(!page2.relaxed_or);
+    }
+
+    #[test]
+    fn empty_or_whitespace_session_id_filter_returns_empty_for_search_and_list_sessions() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let session = SessionRecord {
+            session_id: "sess-only".into(),
+            source_agent: "antigravity".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: None,
+            title: Some("세션 필터".into()),
+            started_at: "2026-12-07T00:00:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+        };
+        let events = vec![EventInput {
+            session_id: "sess-only".into(),
+            external_id: "sf:0".into(),
+            seq: 0,
+            timestamp: "2026-12-07T00:00:00Z".into(),
+            role: Role::User,
+            event_type: EventType::Message,
+            tool_name: None,
+            content: "needle payload inside session".into(),
+            content_size: 29,
+            truncated: false,
+            source_file: None,
+            source_line: None,
+            source_byte_offset: None,
+            metadata_json: None,
+        }];
+        storage.write_batch(Some(&session), &events, None).unwrap();
+
+        for empty_filter in [vec![], vec!["   ".to_string(), "\t".to_string()]] {
+            let search_res = storage
+                .search_with_meta(&SearchQuery {
+                    query: "needle".into(),
+                    session_ids: Some(empty_filter.clone()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(search_res.hits.is_empty());
+            assert!(!search_res.relaxed_or);
+
+            let sessions = storage
+                .list_sessions(&ListSessionsQuery {
+                    session_ids: Some(empty_filter),
+                    include_subagents: true,
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(sessions.is_empty());
+        }
+    }
+
+    #[test]
+    fn hybrid_or_failed_mixed_branch_does_not_leak_bm25_score() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let session = SessionRecord {
+            session_id: "sess-hybrid".into(),
+            source_agent: "antigravity".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: None,
+            title: Some("unrelated".into()),
+            started_at: "2026-12-07T00:00:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+        };
+        let ts = "2026-12-07T00:00:00Z";
+        let events = vec![
+            // Event 1: matches failed mixed branch FTS ("sqlite") + short-only branch ("go"), missing "db"
+            EventInput {
+                session_id: "sess-hybrid".into(),
+                external_id: "hyb:0".into(),
+                seq: 0,
+                timestamp: ts.into(),
+                role: Role::Assistant,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: "sqlite runner will go now".into(),
+                content_size: 25,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            },
+            // Event 2: matches only short-only branch ("go"), no FTS term
+            EventInput {
+                session_id: "sess-hybrid".into(),
+                external_id: "hyb:1".into(),
+                seq: 1,
+                timestamp: ts.into(),
+                role: Role::Assistant,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: "plain runner will go now".into(),
+                content_size: 24,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            },
+            // Event 3: truly satisfies mixed branch ("sqlite" + "db")
+            EventInput {
+                session_id: "sess-hybrid".into(),
+                external_id: "hyb:2".into(),
+                seq: 2,
+                timestamp: ts.into(),
+                role: Role::Assistant,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: "sqlite db engine".into(),
+                content_size: 16,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            },
+            // Event 4: cross-branch mismatch for multi-FTS query ("sqlite" + "py" + "go")
+            EventInput {
+                session_id: "sess-hybrid".into(),
+                external_id: "hyb:3".into(),
+                seq: 3,
+                timestamp: ts.into(),
+                role: Role::Assistant,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: "sqlite py script go".into(),
+                content_size: 19,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            },
+        ];
+        storage.write_batch(Some(&session), &events, None).unwrap();
+
+        // Single mixed branch + short-only branch: "sqlite db OR go"
+        let single = storage
+            .search_with_meta(&SearchQuery {
+                query: "sqlite db OR go".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let score_of = |res: &SearchResult, id: i64| {
+            res.hits
+                .iter()
+                .find(|h| h.event_id == id)
+                .map(|h| h.score)
+                .unwrap()
+        };
+        let bm25_of = |res: &SearchResult, id: i64| {
+            res.candidates
+                .iter()
+                .find(|c| c.event_id == id)
+                .and_then(|c| c.bm25)
+        };
+        assert_eq!(single.hits.len(), 4);
+        assert!(bm25_of(&single, 1).is_none(), "failed mixed branch leaked bm25");
+        assert!(bm25_of(&single, 2).is_none());
+        assert!(bm25_of(&single, 3).is_some());
+        assert!(
+            (score_of(&single, 1) - score_of(&single, 2)).abs() < 1e-9,
+            "failed mixed branch ({}) must score identically to pure short-only match ({})",
+            score_of(&single, 1),
+            score_of(&single, 2)
+        );
+        assert!(score_of(&single, 3) > score_of(&single, 1));
+
+        // Multiple mixed branches + short-only branch: "sqlite db OR rust py OR go"
+        let multi = storage
+            .search_with_meta(&SearchQuery {
+                query: "sqlite db OR rust py OR go".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(multi.hits.len(), 4);
+        assert!(
+            bm25_of(&multi, 4).is_none(),
+            "cross-branch mismatch (sqlite + py) must not leak bm25"
+        );
+        assert!((score_of(&multi, 4) - score_of(&multi, 2)).abs() < 1e-9);
+        assert!(bm25_of(&multi, 3).is_some());
+        assert!(score_of(&multi, 3) > score_of(&multi, 4));
     }
 }

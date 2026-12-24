@@ -1,21 +1,18 @@
 use crate::domain::{EventType, Role, SessionKind, CLI_TOOL_SEARCH, TOOL_SEARCH_MEMORY};
 use crate::storage::usage::since_where_clause;
-use crate::storage::Storage;
+use crate::storage::{parse_db_enum, Storage};
 use anyhow::Result;
 use rusqlite::params;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 const UNASSIGNED_PROJECT_LABEL: &str = "(unassigned)";
 const DEFAULT_PROJECT_REPORT_LIMIT: i64 = 30;
 
-fn parse_db_enum<T: FromStr>(col_idx: usize, raw: String) -> rusqlite::Result<T>
-where
-    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    raw.parse::<T>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(col_idx, rusqlite::types::Type::Text, err.into())
+fn get_str_ref<'a>(row: &'a rusqlite::Row<'_>, col_idx: usize) -> rusqlite::Result<&'a str> {
+    let val = row.get_ref(col_idx)?;
+    val.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(col_idx, val.data_type(), Box::new(err))
     })
 }
 
@@ -104,8 +101,8 @@ impl Storage {
         let rows = stmt
             .query_map([], |row| {
                 Ok(EventBreakdownRow {
-                    role: parse_db_enum(0, row.get(0)?)?,
-                    event_type: parse_db_enum(1, row.get(1)?)?,
+                    role: parse_db_enum(get_str_ref(row, 0)?, 0)?,
+                    event_type: parse_db_enum(get_str_ref(row, 1)?, 1)?,
                     count: row.get(2)?,
                     total_bytes: row.get(3)?,
                 })
@@ -265,10 +262,12 @@ impl Storage {
         }
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let (time_filter, bind_time) = since_where_clause(since_secs, "ts", 4, "AND");
+        // Bare `caller_agent` binds to the row that attains `MAX(ts)` under SQLite's
+        // aggregate bare-column rule, reporting the latest caller rather than lexicographic MAX.
         let sql = format!(
             "SELECT TRIM(query) AS q,
                     COUNT(*) AS cnt,
-                    MAX(caller_agent) AS caller_agent,
+                    caller_agent,
                     MAX(ts) AS last_ts
              FROM usage_log
              WHERE tool_name IN (?2, ?3)
@@ -379,11 +378,10 @@ impl Storage {
         );
         let mut stmt = self.conn().prepare(&sql)?;
         let map_row = |row: &rusqlite::Row<'_>| {
-            let kind_str: String = row.get(2)?;
             Ok(SessionReportRow {
                 session_id: row.get(0)?,
                 source_agent: row.get(1)?,
-                session_kind: kind_str.parse().unwrap_or(SessionKind::User),
+                session_kind: get_str_ref(row, 2)?.parse().unwrap_or(SessionKind::User),
                 parent_session_id: row.get(3)?,
                 project_path: row.get(4)?,
                 title: row.get(5)?,
@@ -480,5 +478,27 @@ mod tests {
             .is_empty());
         assert!(storage.report_recent_usage(None, 0).unwrap().is_empty());
         assert!(storage.report_sessions(0, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn report_zero_result_queries_returns_latest_caller_agent() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "
+                INSERT INTO usage_log (ts, caller_agent, tool_name, query, result_count, latency_ms)
+                VALUES
+                    ('2026-12-10T01:00:00Z', 'zeta',  'search_memory', 'MissingTerm', 0, 4),
+                    ('2026-12-10T02:00:00Z', 'alpha', 'cli_search',    'missingterm', 0, 3);
+                ",
+            )
+            .unwrap();
+
+        let rows = storage.report_zero_result_queries(None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].count, 2);
+        assert_eq!(rows[0].caller_agent, "alpha");
+        assert_eq!(rows[0].last_ts, "2026-12-10T02:00:00Z");
     }
 }

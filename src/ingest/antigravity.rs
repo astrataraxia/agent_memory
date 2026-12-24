@@ -1,9 +1,9 @@
 use crate::config::Config;
 use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
 use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
-use crate::ingest::{
-    derive_session_title, is_self_memory_result, is_self_memory_tool, maybe_redact, DiscoveredFile,
-    ParseOutcome,
+use super::{
+    derive_session_title, format_tool_call, is_self_memory_result, is_self_memory_tool,
+    maybe_redact, DiscoveredFile, ParseOutcome, AGENT_ANTIGRAVITY, FALLBACK_TIMESTAMP,
 };
 use crate::text::{extract_project_dir_cross_os, normalize_newlines};
 use serde::Deserialize;
@@ -14,8 +14,6 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const AGENT_NAME: &str = "antigravity";
-const FALLBACK_TIMESTAMP: &str = "1970-01-01T00:00:00Z";
 const STEP_SEQ_STRIDE: i64 = 100;
 
 const BRAIN_DIR: &str = "brain";
@@ -62,7 +60,7 @@ impl AntigravityAdapter {
     }
 
     pub fn name(&self) -> &'static str {
-        AGENT_NAME
+        AGENT_ANTIGRAVITY
     }
 
     pub fn discover_files(&self) -> Vec<DiscoveredFile> {
@@ -111,7 +109,7 @@ impl AntigravityAdapter {
                 .unwrap_or(0);
 
             discovered.push(DiscoveredFile {
-                source_agent: AGENT_NAME.to_string(),
+                source_agent: AGENT_ANTIGRAVITY.to_string(),
                 session_id,
                 file_path: chosen,
                 file_mtime_ms: mtime_ms,
@@ -166,7 +164,7 @@ impl AntigravityAdapter {
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
                             external_id: format!(
-                                "{AGENT_NAME}:{}:{}:user",
+                                "{AGENT_ANTIGRAVITY}:{}:{}:user",
                                 file.session_id, step_index
                             ),
                             seq: seq_base,
@@ -212,7 +210,7 @@ impl AntigravityAdapter {
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
                             external_id: format!(
-                                "{AGENT_NAME}:{}:{}:thinking",
+                                "{AGENT_ANTIGRAVITY}:{}:{}:thinking",
                                 file.session_id, step_index
                             ),
                             seq: seq_base,
@@ -238,7 +236,7 @@ impl AntigravityAdapter {
                     outcome.events.push(EventInput {
                         session_id: file.session_id.clone(),
                         external_id: format!(
-                            "{AGENT_NAME}:{}:{}:msg",
+                            "{AGENT_ANTIGRAVITY}:{}:{}:msg",
                             file.session_id, step_index
                         ),
                         seq: seq_base.saturating_add(1),
@@ -264,8 +262,7 @@ impl AntigravityAdapter {
                         if inferred_project.is_none() {
                             inferred_project = infer_project_path_from_args(&call.args);
                         }
-                        let args_str = serde_json::to_string(&call.args).unwrap_or_default();
-                        let formatted_call = format!("{}({})", call.name, args_str);
+                        let formatted_call = format_tool_call(&call.name, &call.args);
                         let raw_call = normalize_newlines_cow(&formatted_call);
                         let cleaned = maybe_redact(&raw_call, cfg.redact_secrets);
                         let content_size = cleaned.len() as i64;
@@ -274,7 +271,7 @@ impl AntigravityAdapter {
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
                             external_id: format!(
-                                "{AGENT_NAME}:{}:{}:tc:{}",
+                                "{AGENT_ANTIGRAVITY}:{}:{}:tc:{}",
                                 file.session_id, step_index, idx
                             ),
                             seq: seq_base.saturating_add(2).saturating_add(idx_i64),
@@ -322,7 +319,7 @@ impl AntigravityAdapter {
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
                             external_id: format!(
-                                "{AGENT_NAME}:{}:{}:sys",
+                                "{AGENT_ANTIGRAVITY}:{}:{}:sys",
                                 file.session_id, step_index
                             ),
                             seq: seq_base,
@@ -363,7 +360,7 @@ impl AntigravityAdapter {
                             outcome.events.push(EventInput {
                                 session_id: file.session_id.clone(),
                                 external_id: format!(
-                                    "{AGENT_NAME}:{}:{}:res",
+                                    "{AGENT_ANTIGRAVITY}:{}:{}:res",
                                     file.session_id, step_index
                                 ),
                                 seq: seq_base,
@@ -388,7 +385,7 @@ impl AntigravityAdapter {
         if !outcome.events.is_empty() {
             outcome.session = Some(SessionRecord {
                 session_id: file.session_id.clone(),
-                source_agent: AGENT_NAME.to_string(),
+                source_agent: AGENT_ANTIGRAVITY.to_string(),
                 session_kind: inferred_kind,
                 parent_session_id: inferred_parent,
                 project_path: inferred_project,
@@ -571,41 +568,76 @@ fn extract_outer_envelope(raw: &str, open_tag: &str, close_tag: &str) -> Option<
     extract_outer_envelope_normalized(&normalized, open_tag, close_tag).map(str::to_string)
 }
 
+enum SubagentEnvelopeParse {
+    Matched(SubagentMeta),
+    Rejected,
+    NoHeader,
+}
+
+fn parse_subagent_envelope(inner: &str) -> SubagentEnvelopeParse {
+    let msg_tail = inner
+        .split_inclusive('\n')
+        .scan(0usize, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, line))
+        })
+        .find(|(_, line)| line.trim_start().starts_with(MESSAGE_LINE_PREFIX))
+        .map(|(start, _)| &inner[start..])
+        .unwrap_or(inner);
+
+    let first_line_end = msg_tail.find('\n').unwrap_or(msg_tail.len());
+    let first_line = &msg_tail[..first_line_end];
+    let Some(sender_pos) = first_line.find(SENDER_PREFIX) else {
+        return SubagentEnvelopeParse::NoHeader;
+    };
+    let after_sender_pos = sender_pos + SENDER_PREFIX.len();
+    let after_sender_line = &first_line[after_sender_pos..];
+    let sender = after_sender_line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    if sender.is_empty() || sender.eq_ignore_ascii_case("system") || sender.contains('/') {
+        return SubagentEnvelopeParse::Rejected;
+    }
+
+    let brief = match after_sender_line.find(CONTENT_PREFIX) {
+        Some(rel) => msg_tail[after_sender_pos + rel + CONTENT_PREFIX.len()..].trim(),
+        None => inner,
+    };
+
+    if brief.is_empty() {
+        return SubagentEnvelopeParse::Rejected;
+    }
+
+    SubagentEnvelopeParse::Matched(SubagentMeta {
+        parent_session_id: sender.to_string(),
+        brief: brief.to_string(),
+    })
+}
+
 /// Parses an Antigravity subagent startup `SYSTEM_MESSAGE` to extract `parent_session_id` and brief.
 /// Distinguishes subagent dispatches (`sender=<session_uuid>`) from background task notifications
 /// (`sender=<session_uuid>/task-52` or `sender=system`).
 fn parse_subagent_system_message(raw: &str) -> Option<SubagentMeta> {
     let normalized = normalize_newlines_cow(raw);
-    let start = normalized.find(SYSTEM_MESSAGE_OPEN)?;
-    let after_open = &normalized[start + SYSTEM_MESSAGE_OPEN.len()..];
-    let end = after_open.rfind(SYSTEM_MESSAGE_CLOSE)?;
-    let inner = after_open[..end].trim();
+    let end = normalized.rfind(SYSTEM_MESSAGE_CLOSE)?;
+    let before_close = &normalized[..end];
 
-    let msg_line = inner
-        .lines()
-        .find(|l| l.trim_start().starts_with(MESSAGE_LINE_PREFIX))
-        .unwrap_or(inner);
-
-    let (_, after_sender) = msg_line.split_once(SENDER_PREFIX)?;
-    let sender = after_sender.split_whitespace().next().unwrap_or("").trim();
-
-    if sender.is_empty() || sender.eq_ignore_ascii_case("system") || sender.contains('/') {
-        return None;
+    // Scan `<SYSTEM_MESSAGE>` from the end so the leading preamble ("The following is a
+    // <SYSTEM_MESSAGE>...") does not hijack the match, while still recovering if the brief
+    // body itself mentions `<SYSTEM_MESSAGE>`.
+    for (start, _) in before_close.rmatch_indices(SYSTEM_MESSAGE_OPEN) {
+        let inner = before_close[start + SYSTEM_MESSAGE_OPEN.len()..].trim();
+        match parse_subagent_envelope(inner) {
+            SubagentEnvelopeParse::Matched(meta) => return Some(meta),
+            SubagentEnvelopeParse::Rejected => return None,
+            SubagentEnvelopeParse::NoHeader => continue,
+        }
     }
-
-    let brief = match after_sender.split_once(CONTENT_PREFIX) {
-        Some((_, content)) => content.trim(),
-        None => inner,
-    };
-
-    if brief.is_empty() {
-        return None;
-    }
-
-    Some(SubagentMeta {
-        parent_session_id: sender.to_string(),
-        brief: brief.to_string(),
-    })
+    None
 }
 
 fn strip_tool_timestamps_normalized(norm: &str) -> &str {
@@ -774,6 +806,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_multiline_subagent_system_message_with_preamble() {
+        let multiline = concat!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system.\n\n",
+            "<SYSTEM_MESSAGE>\n",
+            "[Message] timestamp=2026-12-24T07:41:17Z sender=1b294d8f-5f19-4d07-82f8-d1c8912027ab priority=MESSAGE_PRIORITY_HIGH content=Line 1: review src/ingest\n",
+            "Line 2: check <SYSTEM_MESSAGE> edge case\n",
+            "Line 3: run cargo test\n",
+            "</SYSTEM_MESSAGE>"
+        );
+        let meta = parse_subagent_system_message(multiline).unwrap();
+        assert_eq!(
+            meta.parent_session_id,
+            "1b294d8f-5f19-4d07-82f8-d1c8912027ab"
+        );
+        assert_eq!(
+            meta.brief,
+            "Line 1: review src/ingest\nLine 2: check <SYSTEM_MESSAGE> edge case\nLine 3: run cargo test"
+        );
+    }
+
+    #[test]
     fn preserves_ui_tools_ok_results_and_emits_thinking_events() {
         let adapter = AntigravityAdapter::new(PathBuf::from("."));
         let file = DiscoveredFile {
@@ -817,7 +870,7 @@ mod tests {
     fn handles_seq_overflow_blank_timestamp_and_timestamp_stripping_edges() {
         let adapter = AntigravityAdapter::new(PathBuf::from("."));
         let file = DiscoveredFile {
-            source_agent: AGENT_NAME.into(),
+            source_agent: AGENT_ANTIGRAVITY.into(),
             session_id: "conv-edge".into(),
             file_path: PathBuf::from("transcript_full.jsonl"),
             file_mtime_ms: 0,

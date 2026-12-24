@@ -1,8 +1,8 @@
 use crate::domain::{EventInput, SessionRecord};
-use crate::storage::{unix_now_string, Storage};
+use crate::storage::{unix_now_string, Storage, SQLITE_IN_CHUNK_SIZE};
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension};
-use std::collections::HashSet;
+use rusqlite::{params, params_from_iter, OptionalExtension, Row};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct CursorRecord {
@@ -23,12 +23,38 @@ pub struct BatchWriteResult {
     pub skipped: usize,
 }
 
+fn map_cursor_row(r: &Row<'_>) -> rusqlite::Result<CursorRecord> {
+    Ok(CursorRecord {
+        file_path: r.get(0)?,
+        source_agent: r.get(1)?,
+        session_id: r.get(2)?,
+        byte_offset: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+        line_number: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        file_mtime_ms: r.get(5)?,
+        file_size: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+        head_sha: r.get(7)?,
+        tail_sha: r.get(8)?,
+    })
+}
+
 impl Storage {
     pub fn is_session_excluded(&self, session_id: &str) -> Result<bool> {
         let mut stmt = self
             .conn()
             .prepare_cached("SELECT 1 FROM excluded_sessions WHERE session_id = ?1")?;
         Ok(stmt.exists(params![session_id])?)
+    }
+
+    pub fn get_excluded_sessions(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT session_id FROM excluded_sessions")?;
+        let mut rows = stmt.query([])?;
+        let mut excluded = HashSet::new();
+        while let Some(row) = rows.next()? {
+            excluded.insert(row.get(0)?);
+        }
+        Ok(excluded)
     }
 
     pub fn get_cursor(&self, file_path: &str) -> Result<Option<CursorRecord>> {
@@ -38,21 +64,45 @@ impl Storage {
              WHERE file_path = ?1",
         )?;
         let row = stmt
-            .query_row(params![file_path], |r| {
-                Ok(CursorRecord {
-                    file_path: r.get(0)?,
-                    source_agent: r.get(1)?,
-                    session_id: r.get(2)?,
-                    byte_offset: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                    line_number: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                    file_mtime_ms: r.get(5)?,
-                    file_size: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-                    head_sha: r.get(7)?,
-                    tail_sha: r.get(8)?,
-                })
-            })
+            .query_row(params![file_path], map_cursor_row)
             .optional()?;
         Ok(row)
+    }
+
+    pub fn get_cursors_by_paths(&self, paths: &[&str]) -> Result<HashMap<String, CursorRecord>> {
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(paths.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(paths.len());
+        for &path in paths {
+            if seen.insert(path) {
+                unique.push(path);
+            }
+        }
+
+        let mut out = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(SQLITE_IN_CHUNK_SIZE) {
+            let mut sql = String::from(
+                "SELECT file_path, source_agent, session_id, byte_offset, line_number, file_mtime_ms, file_size, head_sha, tail_sha
+                 FROM ingest_cursors
+                 WHERE file_path IN (",
+            );
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut stmt = self.conn().prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+            while let Some(row) = rows.next()? {
+                let rec = map_cursor_row(row)?;
+                out.insert(rec.file_path.clone(), rec);
+            }
+        }
+        Ok(out)
     }
 
     pub fn write_batch(
@@ -458,5 +508,43 @@ mod tests {
         let r3 = storage.replace_session_events(&sess, &[], &cursor).unwrap();
         assert_eq!((r3.inserted, r3.skipped), (0, 0));
         assert_eq!(storage.stats().unwrap().event_count, 0);
+    }
+
+    #[test]
+    fn bulk_excluded_and_cursors_support_chunking_and_dedup() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage.delete_session("ex-1", true, None).unwrap();
+        storage.delete_session("ex-2", true, Some("privacy")).unwrap();
+        let excluded = storage.get_excluded_sessions().unwrap();
+        assert_eq!(excluded.len(), 2);
+        assert!(excluded.contains("ex-1"));
+        assert!(excluded.contains("ex-2"));
+
+        let mut paths = Vec::with_capacity(505);
+        for i in 0..505 {
+            let p = format!("/tmp/file-{i}.jsonl");
+            if i == 0 || i == 504 {
+                let c = CursorRecord {
+                    file_path: p.clone(),
+                    source_agent: "antigravity".into(),
+                    session_id: Some(format!("s-{i}")),
+                    byte_offset: i as u64,
+                    line_number: 1,
+                    file_mtime_ms: 1000,
+                    file_size: i as u64,
+                    head_sha: None,
+                    tail_sha: None,
+                };
+                storage.write_batch(None, &[], Some(&c)).unwrap();
+            }
+            paths.push(p);
+        }
+        let mut refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        refs.push(paths[0].as_str());
+        let found = storage.get_cursors_by_paths(&refs).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[&paths[0]].byte_offset, 0);
+        assert_eq!(found[&paths[504]].byte_offset, 504);
+        assert!(storage.get_cursors_by_paths(&[]).unwrap().is_empty());
     }
 }

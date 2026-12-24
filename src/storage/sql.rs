@@ -1,6 +1,11 @@
 use crate::domain::{SqlQueryOptions, SqlQueryResult};
+pub use crate::domain::{
+    DEFAULT_SQL_MAX_CELL_CHARS as DEFAULT_MAX_CELL_CHARS, MAX_SQL_MAX_ROWS as MAX_SQL_ROWS,
+    MAX_SQL_TIMEOUT_MS, MIN_SQL_TIMEOUT_MS,
+};
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -8,15 +13,18 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 pub const MAX_SQL_QUERY_CHARS: usize = 8_192;
-pub const MAX_SQL_ROWS: usize = 500;
-pub const MIN_SQL_TIMEOUT_MS: u64 = 50;
-pub const MAX_SQL_TIMEOUT_MS: u64 = 10_000;
-pub const DEFAULT_MAX_CELL_CHARS: usize = 2_000;
 pub const MAX_CELL_CHARS: usize = 32_000;
 const MAX_SQL_VALUE_BYTES: i32 = 4 * 1024 * 1024;
 const CELL_TRUNCATED_SUFFIX: &str = "… [truncated]";
+const PRAGMA_TABLE_PREFIX: &str = "pragma_";
 
 const FORBIDDEN_KEYWORDS: &[&str] = &["ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX"];
+
+fn has_pragma_table_prefix(ident: &str) -> bool {
+    ident
+        .get(..PRAGMA_TABLE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PRAGMA_TABLE_PREFIX))
+}
 
 fn is_select_or_with(tok: &str) -> bool {
     tok.eq_ignore_ascii_case("SELECT") || tok.eq_ignore_ascii_case("WITH")
@@ -72,9 +80,7 @@ pub fn validate_readonly_sql(sql: &str) -> Result<String> {
         if FORBIDDEN_KEYWORDS
             .iter()
             .any(|kw| tok.eq_ignore_ascii_case(kw))
-            || tok
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PRAGMA_"))
+            || has_pragma_table_prefix(tok)
         {
             return Err(anyhow!(
                 "forbidden SQL keyword '{}'",
@@ -216,14 +222,15 @@ impl Storage {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES);
-            conn.execute_batch(
+            conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+            conn.execute_batch(&format!(
                 "
                 PRAGMA query_only = ON;
-                PRAGMA busy_timeout = 2000;
+                PRAGMA busy_timeout = {timeout_ms};
                 PRAGMA temp_store = MEMORY;
                 PRAGMA cache_size = -8000;
                 ",
-            )?;
+            ))?;
             execute_readonly_query(&conn, &validated_sql, max_rows, timeout_ms, max_cell_chars)
         }
     }
@@ -232,15 +239,18 @@ impl Storage {
 struct InMemoryReadOnlyGuard<'a> {
     conn: &'a Connection,
     prev_length_limit: i32,
+    prev_attached_limit: i32,
 }
 
 impl<'a> InMemoryReadOnlyGuard<'a> {
     fn enter(conn: &'a Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA query_only = ON;")?;
         let prev_length_limit = conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES);
+        let prev_attached_limit = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
         Ok(Self {
             conn,
             prev_length_limit,
+            prev_attached_limit,
         })
     }
 }
@@ -248,16 +258,47 @@ impl<'a> InMemoryReadOnlyGuard<'a> {
 impl Drop for InMemoryReadOnlyGuard<'_> {
     fn drop(&mut self) {
         self.conn
+            .set_limit(Limit::SQLITE_LIMIT_ATTACHED, self.prev_attached_limit);
+        self.conn
             .set_limit(Limit::SQLITE_LIMIT_LENGTH, self.prev_length_limit);
         let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
     }
 }
 
-struct ProgressHandlerGuard<'a>(&'a Connection);
+// Removes authorizer and progress hooks before returning so shared in-memory
+// connections can restore PRAGMA query_only = OFF and resume normal writes.
+struct QueryHooksGuard<'a>(&'a Connection);
 
-impl Drop for ProgressHandlerGuard<'_> {
+impl Drop for QueryHooksGuard<'_> {
     fn drop(&mut self) {
         self.0.progress_handler(0, None::<fn() -> bool>);
+        self.0
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
+// SQLite parser-level defense-in-depth: rejects quoted pragma_* table-valued
+// functions, PRAGMA, ATTACH/DETACH, and any write/DDL actions even if bypassed
+// past lexical validation.
+fn authorize_readonly_sql(ctx: AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Select | AuthAction::Recursive | AuthAction::Function { .. } => {
+            Authorization::Allow
+        }
+        AuthAction::Read { table_name, .. } => {
+            if has_pragma_table_prefix(table_name) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        // FTS5 internally queries read-only `PRAGMA data_version` to check cache validity;
+        // direct table-valued `pragma_data_version` is still denied by AuthAction::Read above.
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value: None,
+        } if pragma_name.eq_ignore_ascii_case("data_version") => Authorization::Allow,
+        _ => Authorization::Deny,
     }
 }
 
@@ -270,8 +311,9 @@ fn execute_readonly_query(
 ) -> Result<SqlQueryResult> {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(timeout_ms);
+    let _hooks_guard = QueryHooksGuard(conn);
     conn.progress_handler(1_000, Some(move || Instant::now() >= deadline));
-    let _handler_guard = ProgressHandlerGuard(conn);
+    conn.authorizer(Some(authorize_readonly_sql));
 
     let mut stmt = conn
         .prepare(sql)
@@ -596,5 +638,92 @@ mod tests {
             .to_string();
         assert!(err.contains("too big"), "unexpected error: {}", err);
         assert_eq!(storage.conn().limit(Limit::SQLITE_LIMIT_LENGTH), before);
+    }
+
+    #[test]
+    fn authorizer_blocks_quoted_pragmas_and_attach_while_allowing_readonly_features() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut mem_storage = Storage::open_in_memory().unwrap();
+        let mut file_storage = Storage::open(tmp.path()).unwrap();
+        seed_storage(&mut mem_storage);
+        seed_storage(&mut file_storage);
+
+        let blocked_queries = [
+            "SELECT * FROM \"pragma_database_list\"",
+            "SELECT * FROM `pragma_table_info`('events')",
+            "SELECT * FROM [pragma_compile_options]",
+            "SELECT * FROM \"PRAGMA_table_list\"",
+            "SELECT * FROM \"pragma_data_version\"",
+            "ATTACH DATABASE ':memory:' AS extra_db",
+        ];
+
+        let allowed_queries = [
+            "SELECT COUNT(*) FROM events",
+            "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5) SELECT SUM(n) FROM nums",
+            "EXPLAIN SELECT id FROM events WHERE id = 1",
+            "EXPLAIN QUERY PLAN SELECT id FROM events WHERE id = 1",
+            "SELECT e.id, bm25(events_fts) AS rank, snippet(events_fts, 0, '[', ']', '...', 8) AS snip FROM events_fts JOIN events e ON e.id = events_fts.rowid WHERE events_fts MATCH '\"SQL_NEEDLE_2\"'",
+            "SELECT value FROM json_each('[10, 20, 30]')",
+        ];
+
+        for storage in [&mem_storage, &file_storage] {
+            for bad in blocked_queries {
+                assert!(
+                    storage.query_sql(bad, &SqlQueryOptions::default()).is_err(),
+                    "expected authorizer/validator to block: {}",
+                    bad
+                );
+            }
+            for good in allowed_queries {
+                let res = storage.query_sql(good, &SqlQueryOptions::default());
+                assert!(
+                    res.is_ok(),
+                    "expected read-only query to succeed ({}): {:?}",
+                    good,
+                    res.err()
+                );
+                assert!(res.unwrap().row_count >= 1, "expected rows for: {}", good);
+            }
+        }
+
+        // Verify authorizer blocks ATTACH directly even if lexical validation is bypassed.
+        let before_attached = mem_storage.conn().limit(Limit::SQLITE_LIMIT_ATTACHED);
+        let direct_attach = execute_readonly_query(
+            mem_storage.conn(),
+            "ATTACH DATABASE ':memory:' AS bypassed",
+            10,
+            200,
+            100,
+        );
+        assert!(direct_attach.is_err());
+        assert_eq!(
+            mem_storage.conn().limit(Limit::SQLITE_LIMIT_ATTACHED),
+            before_attached
+        );
+
+        // Verify in-memory connection properly clears authorizer and query_only after query_sql.
+        mem_storage
+            .write_batch(
+                None,
+                &[EventInput {
+                    session_id: "sess-sql-1".into(),
+                    external_id: "ext-sql-after-readonly".into(),
+                    seq: 99,
+                    timestamp: "2026-12-01T00:09:00Z".into(),
+                    role: Role::User,
+                    event_type: EventType::Message,
+                    tool_name: None,
+                    content: "write after query_sql works".into(),
+                    content_size: 27,
+                    truncated: false,
+                    source_file: None,
+                    source_line: None,
+                    source_byte_offset: None,
+                    metadata_json: None,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(mem_storage.stats().unwrap().event_count, 6);
     }
 }

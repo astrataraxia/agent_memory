@@ -1,8 +1,12 @@
 use crate::config::Config;
 use crate::domain::{
     EventType, ListSessionsQuery, Role, SearchQuery, SortOrder, SqlQueryOptions,
-    TOOL_GET_EVENT_DETAIL, TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_QUERY_SQL,
-    TOOL_SEARCH_MEMORY,
+    DEFAULT_CONTEXT_AFTER, DEFAULT_CONTEXT_BEFORE, DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_DETAIL_LIMIT,
+    DEFAULT_MAX_PER_SESSION, DEFAULT_SEARCH_LIMIT, DEFAULT_SESSIONS_LIMIT, DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_TIMEOUT_MS, MAX_CONTEXT_CHARS, MAX_CONTEXT_WINDOW, MAX_DETAIL_LIMIT,
+    MAX_PER_SESSION_CAP, MAX_SEARCH_LIMIT, MAX_SESSIONS_LIMIT, MAX_SQL_MAX_ROWS,
+    MAX_SQL_TIMEOUT_MS, MIN_CONTEXT_CHARS, MIN_SQL_TIMEOUT_MS, TOOL_GET_EVENT_DETAIL,
+    TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_QUERY_SQL, TOOL_SEARCH_MEMORY,
 };
 use crate::mcp::format::{
     format_context_compact, format_detail_compact, format_details_batch_compact,
@@ -152,8 +156,8 @@ pub fn tool_definitions() -> Value {
                     "max_per_session": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 50,
-                        "default": 2,
+                        "maximum": MAX_PER_SESSION_CAP,
+                        "default": DEFAULT_MAX_PER_SESSION,
                         "description": "Maximum hits returned per session when session_id is not set (0 for unlimited, default: 2)."
                     },
                     "sort": {
@@ -170,8 +174,8 @@ pub fn tool_definitions() -> Value {
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 50,
-                        "default": 10
+                        "maximum": MAX_SEARCH_LIMIT,
+                        "default": DEFAULT_SEARCH_LIMIT
                     },
                     "response_format": {
                         "type": "string",
@@ -196,22 +200,22 @@ pub fn tool_definitions() -> Value {
                     "before": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 30,
-                        "default": 3,
+                        "maximum": MAX_CONTEXT_WINDOW,
+                        "default": DEFAULT_CONTEXT_BEFORE,
                         "description": "Number of sequence steps before the anchor event."
                     },
                     "after": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 30,
-                        "default": 3,
+                        "maximum": MAX_CONTEXT_WINDOW,
+                        "default": DEFAULT_CONTEXT_AFTER,
                         "description": "Number of sequence steps after the anchor event."
                     },
                     "max_chars": {
                         "type": "integer",
-                        "minimum": 500,
-                        "maximum": 32000,
-                        "default": 8000,
+                        "minimum": MIN_CONTEXT_CHARS,
+                        "maximum": MAX_CONTEXT_CHARS,
+                        "default": DEFAULT_CONTEXT_MAX_CHARS,
                         "description": "Total character budget across returned events."
                     },
                     "response_format": {
@@ -250,8 +254,8 @@ pub fn tool_definitions() -> Value {
                     "limit": {
                         "type": "integer",
                         "minimum": 100,
-                        "maximum": 64000,
-                        "default": 8000,
+                        "maximum": MAX_DETAIL_LIMIT,
+                        "default": DEFAULT_DETAIL_LIMIT,
                         "description": "Maximum characters to return (total budget when using event_ids, default 16000 for batch)."
                     },
                     "full": {
@@ -309,8 +313,8 @@ pub fn tool_definitions() -> Value {
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 100,
-                        "default": 10
+                        "maximum": MAX_SESSIONS_LIMIT,
+                        "default": DEFAULT_SESSIONS_LIMIT
                     },
                     "response_format": {
                         "type": "string",
@@ -334,15 +338,15 @@ pub fn tool_definitions() -> Value {
                     "max_rows": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 500,
-                        "default": 100,
+                        "maximum": MAX_SQL_MAX_ROWS,
+                        "default": DEFAULT_SQL_MAX_ROWS,
                         "description": "Maximum rows to return (default: 100, max: 500)."
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "minimum": 50,
-                        "maximum": 10000,
-                        "default": 2000,
+                        "minimum": MIN_SQL_TIMEOUT_MS,
+                        "maximum": MAX_SQL_TIMEOUT_MS,
+                        "default": DEFAULT_SQL_TIMEOUT_MS,
                         "description": "Execution timeout in milliseconds (default: 2000, max: 10000)."
                     },
                     "response_format": {
@@ -482,14 +486,10 @@ fn handle_search(
         date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
         date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
         include_subagents: opt_bool(args, "include_subagents", true)?,
-        max_per_session: match args.get("max_per_session").and_then(Value::as_u64) {
-            Some(0) => None,
-            Some(n) => Some(u64_to_usize_saturating(n)),
-            None => Some(2),
-        },
+        max_per_session: parse_max_per_session(args),
         sort,
         offset: opt_usize(args, "offset", 0),
-        limit: opt_usize(args, "limit", 10),
+        limit: opt_usize(args, "limit", DEFAULT_SEARCH_LIMIT),
     };
 
     let res = service.search(TOOL_SEARCH_MEMORY, &q)?;
@@ -517,9 +517,9 @@ fn handle_session_context(
     let event_id = req_i64(args, "event_id")?;
     let req = ContextRequest {
         event_id,
-        before: opt_usize(args, "before", 3),
-        after: opt_usize(args, "after", 3),
-        max_chars: opt_usize(args, "max_chars", 8000),
+        before: opt_usize(args, "before", DEFAULT_CONTEXT_BEFORE),
+        after: opt_usize(args, "after", DEFAULT_CONTEXT_AFTER),
+        max_chars: opt_usize(args, "max_chars", DEFAULT_CONTEXT_MAX_CHARS),
     };
 
     let ctx = service.session_context(TOOL_GET_SESSION_CONTEXT, req)?;
@@ -542,7 +542,7 @@ fn handle_event_detail(
         let req = DetailRequest {
             event_id: ids[0],
             offset: opt_usize(args, "offset", 0),
-            limit: opt_usize(args, "limit", 8000),
+            limit: opt_usize(args, "limit", DEFAULT_DETAIL_LIMIT),
             full,
         };
         let detail = service.event_detail(TOOL_GET_EVENT_DETAIL, req)?;
@@ -589,7 +589,7 @@ fn handle_list_sessions(
         date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
         include_subagents: opt_bool(args, "include_subagents", false)?,
         offset: opt_usize(args, "offset", 0),
-        limit: opt_usize(args, "limit", 10),
+        limit: opt_usize(args, "limit", DEFAULT_SESSIONS_LIMIT),
     };
 
     let sessions = service.list_sessions(TOOL_LIST_RECENT_SESSIONS, &q)?;
@@ -663,6 +663,14 @@ fn opt_usize(args: &Value, key: &str, default: usize) -> usize {
 
 fn u64_to_usize_saturating(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+fn parse_max_per_session(args: &Value) -> Option<usize> {
+    match args.get("max_per_session").and_then(Value::as_u64) {
+        Some(0) => None,
+        Some(n) => Some(u64_to_usize_saturating(n).min(MAX_PER_SESSION_CAP)),
+        None => Some(DEFAULT_MAX_PER_SESSION),
+    }
 }
 
 fn opt_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
@@ -806,5 +814,24 @@ mod tests {
     fn wait_if_running_handles_large_budget_without_overflow() {
         let coord = SyncCoordinator::new(false);
         assert!(!coord.wait_if_running(Duration::MAX));
+    }
+
+    #[test]
+    fn max_per_session_clamps_to_schema_cap_and_handles_zero_and_defaults() {
+        assert_eq!(parse_max_per_session(&json!({})), Some(DEFAULT_MAX_PER_SESSION));
+        assert_eq!(parse_max_per_session(&json!({ "max_per_session": 0 })), None);
+        assert_eq!(parse_max_per_session(&json!({ "max_per_session": 12 })), Some(12));
+        assert_eq!(
+            parse_max_per_session(&json!({ "max_per_session": 999 })),
+            Some(MAX_PER_SESSION_CAP)
+        );
+        assert_eq!(
+            parse_max_per_session(&json!({ "max_per_session": u64::MAX })),
+            Some(MAX_PER_SESSION_CAP)
+        );
+        assert_eq!(
+            parse_max_per_session(&json!({ "max_per_session": -5 })),
+            Some(DEFAULT_MAX_PER_SESSION)
+        );
     }
 }

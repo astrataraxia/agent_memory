@@ -405,7 +405,10 @@
 
   // Theme initialization
   const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const savedTheme = localStorage.getItem("agent-memory-report-theme");
+  let savedTheme = null;
+  try {
+    savedTheme = localStorage.getItem("agent-memory-report-theme");
+  } catch (_) {}
   const initialTheme = savedTheme || (prefersDark ? "dark" : "light");
   document.documentElement.setAttribute("data-theme", initialTheme);
   const themeBtn = document.getElementById("theme-toggle");
@@ -417,7 +420,9 @@
   themeBtn.addEventListener("click", () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem("agent-memory-report-theme", next);
+    try {
+      localStorage.setItem("agent-memory-report-theme", next);
+    } catch (_) {}
     syncThemeLabel();
   });
 
@@ -468,18 +473,34 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => t.classList.remove("show"), 1800);
   }
+  function fallbackCopy(text, label) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast(label || "Copied to clipboard");
+    } catch (_) {
+      showToast("Copy failed");
+    } finally {
+      document.body.removeChild(ta);
+    }
+  }
   function copyText(text, label) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => showToast(label || "Copied to clipboard"));
+      navigator.clipboard
+        .writeText(text)
+        .then(() => showToast(label || "Copied to clipboard"))
+        .catch(() => fallbackCopy(text, label));
     } else {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      showToast(label || "Copied to clipboard");
+      fallbackCopy(text, label);
     }
+  }
+  function quoteShellArg(val) {
+    const str = String(val);
+    if (str.length > 0 && !/[^A-Za-z0-9._:-]/.test(str)) return str;
+    return '"' + str.replace(/[\\"$`]/g, "\\$&").replace(/\r/g, "\\r").replace(/\n/g, "\\n") + '"';
   }
   function renderBarList(container, items, colorVar) {
     container.innerHTML = "";
@@ -757,7 +778,7 @@
         el("th", { text: "Actions" }),
       ])),
       el("tbody", null, rows.map((s) => {
-        const delCmd = "agent-memory delete-session " + s.session_id + " --exclude";
+        const delCmd = "agent-memory delete-session " + quoteShellArg(s.session_id) + " --exclude";
         return el("tr", null, [
           el("td", null, [
             el("div", { text: s.title || "(untitled)" }),

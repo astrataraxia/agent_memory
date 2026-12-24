@@ -11,7 +11,7 @@ pub enum SessionKind {
 }
 
 impl SessionKind {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             SessionKind::User => "user",
             SessionKind::Subagent => "subagent",
@@ -50,7 +50,7 @@ pub enum Role {
 }
 
 impl Role {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Role::User => "user",
             Role::Assistant => "assistant",
@@ -93,7 +93,7 @@ pub enum EventType {
 }
 
 impl EventType {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(&self) -> &'static str {
         match self {
             EventType::Message => "message",
             EventType::Thinking => "thinking",
@@ -136,6 +136,39 @@ pub const CLI_TOOL_CONTEXT: &str = "cli_context";
 pub const CLI_TOOL_DETAIL: &str = "cli_detail";
 pub const CLI_TOOL_SESSIONS: &str = "cli_sessions";
 pub const CLI_TOOL_SQL: &str = "cli_sql";
+
+// Shared query/tool defaults and bounds across CLI, MCP, and storage.
+pub const DEFAULT_SEARCH_LIMIT: usize = 10;
+pub const MAX_SEARCH_LIMIT: usize = 50;
+pub const DEFAULT_MAX_PER_SESSION: usize = 2;
+pub const MAX_PER_SESSION_CAP: usize = 50;
+
+pub const DEFAULT_CONTEXT_BEFORE: usize = 3;
+pub const DEFAULT_CONTEXT_AFTER: usize = 3;
+pub const MAX_CONTEXT_WINDOW: usize = 30;
+pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 8_000;
+pub const MIN_CONTEXT_CHARS: usize = 500;
+pub const MAX_CONTEXT_CHARS: usize = 32_000;
+
+pub const DEFAULT_DETAIL_LIMIT: usize = 8_000;
+pub const MAX_DETAIL_LIMIT: usize = 64_000;
+
+pub const DEFAULT_SESSIONS_LIMIT: usize = 10;
+pub const MAX_SESSIONS_LIMIT: usize = 100;
+
+pub const DEFAULT_SQL_MAX_ROWS: usize = 100;
+pub const MAX_SQL_MAX_ROWS: usize = 500;
+pub const DEFAULT_SQL_TIMEOUT_MS: u64 = 2_000;
+pub const MIN_SQL_TIMEOUT_MS: u64 = 50;
+pub const MAX_SQL_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_SQL_MAX_CELL_CHARS: usize = 2_000;
+
+pub const FTS_AUTO_OPTIMIZE_EVENTS: usize = 200;
+pub const FTS_AUTO_OPTIMIZE_FILES: usize = 5;
+
+// Shared framing markers between MCP output and ingest self-memory filtering.
+pub const UNTRUSTED_DATA_OPEN_PREFIX: &str = "<<agent-memory-data ";
+pub const UNTRUSTED_DATA_LEGACY_MARKER: &str = "[UNTRUSTED HISTORICAL DATA:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -271,9 +304,9 @@ pub struct SqlQueryOptions {
 impl Default for SqlQueryOptions {
     fn default() -> Self {
         Self {
-            max_rows: 100,
-            timeout_ms: 2_000,
-            max_cell_chars: 2_000,
+            max_rows: DEFAULT_SQL_MAX_ROWS,
+            timeout_ms: DEFAULT_SQL_TIMEOUT_MS,
+            max_cell_chars: DEFAULT_SQL_MAX_CELL_CHARS,
         }
     }
 }
@@ -425,6 +458,13 @@ pub struct SyncReport {
     pub remaining_files: usize,
     pub elapsed_ms: u128,
     pub budget_reached: bool,
+}
+
+impl SyncReport {
+    pub fn should_optimize_fts(&self) -> bool {
+        self.events_inserted >= FTS_AUTO_OPTIMIZE_EVENTS
+            || self.files_synced >= FTS_AUTO_OPTIMIZE_FILES
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
