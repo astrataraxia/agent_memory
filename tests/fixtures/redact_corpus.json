@@ -1,0 +1,178 @@
+{
+  "must_redact": [
+    {
+      "name": "double_quoted_leading_dollar_lowercase",
+      "input": "db_password=\"$ecretPass123\"",
+      "expected": "db_password=\"[REDACTED]\"",
+      "leaked_substrings": ["$ecretPass123", "ecretPass123"]
+    },
+    {
+      "name": "double_quoted_leading_dollar_digits",
+      "input": "api_key=\"$100_secret_val\"",
+      "expected": "api_key=\"[REDACTED]\"",
+      "leaked_substrings": ["$100_secret_val", "secret_val"]
+    },
+    {
+      "name": "double_quoted_bcrypt_hash",
+      "input": "password=\"$2b$10$abcdef1234567890\"",
+      "expected": "password=\"[REDACTED]\"",
+      "leaked_substrings": ["$2b$10$", "abcdef1234567890"]
+    },
+    {
+      "name": "single_quoted_leading_dollar_literal",
+      "input": "secret='$MyLiteralSecret99'",
+      "expected": "secret='[REDACTED]'",
+      "leaked_substrings": ["$MyLiteralSecret99", "MyLiteralSecret99"]
+    },
+    {
+      "name": "double_quoted_with_parens",
+      "input": "password=\"my(secret)pass99\"",
+      "expected": "password=\"[REDACTED]\"",
+      "leaked_substrings": ["my(secret)pass99"]
+    },
+    {
+      "name": "single_quoted_with_parens",
+      "input": "client_secret='tok(v1)abcdefgh'",
+      "expected": "client_secret='[REDACTED]'",
+      "leaked_substrings": ["tok(v1)abcdefgh"]
+    },
+    {
+      "name": "json_quoted_with_parens",
+      "input": "{\"api_key\": \"key(prod)12345678\"}",
+      "expected": "{\"api_key\": \"[REDACTED]\"}",
+      "leaked_substrings": ["key(prod)12345678"]
+    },
+    {
+      "name": "double_quoted_dollar_and_parens",
+      "input": "db_password=\"$ecret(Pass)99!\"",
+      "expected": "db_password=\"[REDACTED]\"",
+      "leaked_substrings": ["$ecret(Pass)99!"]
+    },
+    {
+      "name": "unquoted_snake_secret_with_digits",
+      "input": "api_key: my_very_long_secret_value_999",
+      "expected": "api_key: [REDACTED]",
+      "leaked_substrings": ["my_very_long_secret_value_999"]
+    },
+    {
+      "name": "unquoted_jwt_secret",
+      "input": "JWT_SECRET=super_secret_jwt_signing_key_2026",
+      "expected": "JWT_SECRET=[REDACTED]",
+      "leaked_substrings": ["super_secret_jwt_signing_key_2026"]
+    },
+    {
+      "name": "unquoted_dotted_with_digits_v1",
+      "input": "password=v1.secret_token_999",
+      "expected": "password=[REDACTED]",
+      "leaked_substrings": ["v1.secret_token_999"]
+    },
+    {
+      "name": "unquoted_dotted_alphanumeric",
+      "input": "password=abc12345.def67890",
+      "expected": "password=[REDACTED]",
+      "leaked_substrings": ["abc12345.def67890"]
+    },
+    {
+      "name": "unquoted_dotted_high_entropy_mixed_case",
+      "input": "api_key=aBcDeFgH.iJkLmNoP",
+      "expected": "api_key=[REDACTED]",
+      "leaked_substrings": ["aBcDeFgH.iJkLmNoP"]
+    },
+    {
+      "name": "quoted_provider_token_keeps_specific_tag",
+      "input": "api_key=\"sk-proj-abcdefghijklmnopqrstuvwxyz123456\"",
+      "expected": "api_key=\"[REDACTED_API_KEY]\"",
+      "leaked_substrings": ["sk-proj-abcdefghijklmnopqrstuvwxyz123456"]
+    }
+  ],
+  "must_preserve": [
+    {
+      "name": "rust_let_field_access",
+      "input": "let password = config.password;"
+    },
+    {
+      "name": "python_self_password",
+      "input": "password = self.password"
+    },
+    {
+      "name": "cfg_api_key",
+      "input": "api_key = cfg.api_key"
+    },
+    {
+      "name": "nested_req_body_client_secret",
+      "input": "client_secret = req.body.client_secret;"
+    },
+    {
+      "name": "js_process_env_auth_token",
+      "input": "let token = process.env.AUTH_TOKEN;"
+    },
+    {
+      "name": "opts_db_password",
+      "input": "password = opts.db_password"
+    },
+    {
+      "name": "nested_self_settings_api_key",
+      "input": "api_key = self.settings.api_key;"
+    },
+    {
+      "name": "ts_this_password_camel_case",
+      "input": "this.password = options.dbPassword;"
+    },
+    {
+      "name": "rust_namespace_config_default",
+      "input": "let secret = Config::default;"
+    },
+    {
+      "name": "rust_option_none",
+      "input": "password = Option::None;"
+    },
+    {
+      "name": "cpp_arrow_access",
+      "input": "password = ctx->password;"
+    },
+    {
+      "name": "unquoted_env_var_ref",
+      "input": "OPENAI_API_KEY=$OPENAI_API_KEY"
+    },
+    {
+      "name": "double_quoted_env_var_ref",
+      "input": "OPENAI_API_KEY=\"$OPENAI_API_KEY\""
+    },
+    {
+      "name": "double_quoted_braced_env_var_ref",
+      "input": "DB_PASSWORD=\"${DB_PASSWORD}\""
+    },
+    {
+      "name": "double_quoted_braced_env_var_fallback",
+      "input": "API_KEY=\"${API_KEY:-fallback}\""
+    },
+    {
+      "name": "rust_env_var_call",
+      "input": "let client_secret = env::var(\"CLIENT_SECRET\");"
+    },
+    {
+      "name": "js_undefined_literal",
+      "input": "password = undefined;"
+    },
+    {
+      "name": "short_word_value",
+      "input": "password = short"
+    },
+    {
+      "name": "quoted_prose_with_spaces",
+      "input": "password = \"Please enter your password\""
+    },
+    {
+      "name": "already_redacted_quoted",
+      "input": "password=\"[REDACTED]\""
+    },
+    {
+      "name": "already_redacted_provider_tag",
+      "input": "api_key=\"[REDACTED_API_KEY]\""
+    },
+    {
+      "name": "already_redacted_unquoted",
+      "input": "password=[REDACTED]"
+    }
+  ]
+}

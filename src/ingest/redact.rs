@@ -5,6 +5,11 @@ use std::sync::LazyLock;
 const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
 const REDACTED_GITHUB_TOKEN: &str = "[REDACTED_GITHUB_TOKEN]";
 const REDACTED_AUTH_TOKEN: &str = "$1$2[REDACTED_TOKEN]$3";
+const REDACTED_LITERAL: &str = "[REDACTED]";
+
+const ASSIGN_DOUBLE_QUOTED_PATTERN: &str = r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(["']?\s*[:=]\s*)"([^\s"\r\n]{8,})"((?:[\s,;})\r\n]|$))"#;
+const ASSIGN_SINGLE_QUOTED_PATTERN: &str = r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(["']?\s*[:=]\s*)'([^\s'\r\n]{8,})'((?:[\s,;})\r\n]|$))"#;
+const ASSIGN_UNQUOTED_PATTERN: &str = r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(["']?\s*[:=]\s*)([^\[\$\(\s"',;}{][^\s"',;}{()]{7,})((?:[\s,;})\r\n]|$))"#;
 
 const RULE_SPECS: &[(&str, &str)] = &[
     (
@@ -50,10 +55,6 @@ const RULE_SPECS: &[(&str, &str)] = &[
         r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
         "[REDACTED_JWT]",
     ),
-    (
-        r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(["']?\s*[:=]\s*["']?)([^\[\$\(\s"',;}{][^\s"',;}{()]{7,})(["']?(?:[\s,;})\r\n]|$))"#,
-        "$1$2[REDACTED]$4",
-    ),
 ];
 
 struct RedactRule {
@@ -64,11 +65,19 @@ struct RedactRule {
 struct Redactor {
     prefilter: RegexSet,
     rules: Vec<RedactRule>,
+    assign_double_quoted: Regex,
+    assign_single_quoted: Regex,
+    assign_unquoted: Regex,
 }
 
 static REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
-    let prefilter = RegexSet::new(RULE_SPECS.iter().map(|(pat, _)| *pat))
-        .expect("static redaction RegexSet patterns must compile");
+    let all_patterns = RULE_SPECS.iter().map(|(pat, _)| *pat).chain([
+        ASSIGN_DOUBLE_QUOTED_PATTERN,
+        ASSIGN_SINGLE_QUOTED_PATTERN,
+        ASSIGN_UNQUOTED_PATTERN,
+    ]);
+    let prefilter =
+        RegexSet::new(all_patterns).expect("static redaction RegexSet patterns must compile");
     let rules = RULE_SPECS
         .iter()
         .map(|(pat, replacement)| RedactRule {
@@ -76,12 +85,148 @@ static REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
             replacement,
         })
         .collect();
-    Redactor { prefilter, rules }
+    Redactor {
+        prefilter,
+        rules,
+        assign_double_quoted: Regex::new(ASSIGN_DOUBLE_QUOTED_PATTERN)
+            .expect("double-quoted assignment regex must compile"),
+        assign_single_quoted: Regex::new(ASSIGN_SINGLE_QUOTED_PATTERN)
+            .expect("single-quoted assignment regex must compile"),
+        assign_unquoted: Regex::new(ASSIGN_UNQUOTED_PATTERN)
+            .expect("unquoted assignment regex must compile"),
+    }
 });
 
-pub fn redact_secrets(input: &str) -> String {
+fn is_already_redacted(val: &str) -> bool {
+    val.starts_with('[') && val.ends_with(']')
+}
+
+fn is_double_quoted_env_ref(val: &str) -> bool {
+    if let Some(inner) = val.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        let name = inner.split([':', '-']).next().unwrap_or("");
+        let bytes = name.as_bytes();
+        return !bytes.is_empty()
+            && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    }
+    if let Some(name) = val.strip_prefix('$') {
+        let bytes = name.as_bytes();
+        return !bytes.is_empty()
+            && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+    }
+    false
+}
+
+fn should_redact_quoted(val: &str, quote: char) -> bool {
+    !is_already_redacted(val) && !(quote == '"' && is_double_quoted_env_ref(val))
+}
+
+fn is_plain_code_ident(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphabetic() || *b == b'_') {
+        return false;
+    }
+    let mut prev_upper: Option<bool> = None;
+    let mut transitions = 0usize;
+    for &b in bytes {
+        if b.is_ascii_alphabetic() {
+            let is_upper = b.is_ascii_uppercase();
+            if let Some(prev) = prev_upper {
+                if prev != is_upper {
+                    transitions += 1;
+                    if transitions > 3 {
+                        return false;
+                    }
+                }
+            }
+            prev_upper = Some(is_upper);
+        } else {
+            prev_upper = None;
+        }
+    }
+    true
+}
+
+fn is_code_path_expr(val: &str) -> bool {
+    for delim in [".", "::", "->"] {
+        if val.contains(delim) {
+            let mut count = 0usize;
+            let all_idents = val.split(delim).all(|seg| {
+                count += 1;
+                is_plain_code_ident(seg)
+            });
+            return count >= 2 && all_idents;
+        }
+    }
+    false
+}
+
+fn should_redact_unquoted(val: &str) -> bool {
+    !is_already_redacted(val) && !val.eq_ignore_ascii_case("undefined") && !is_code_path_expr(val)
+}
+
+fn replace_filtered<'a>(
+    regex: &Regex,
+    input: &'a str,
+    mut accept: impl FnMut(&str) -> bool,
+    quote: Option<char>,
+) -> Cow<'a, str> {
+    let mut out: Option<String> = None;
+    let mut written = 0usize;
+    for caps in regex.captures_iter(input) {
+        let Some(val) = caps.get(3) else {
+            continue;
+        };
+        let Some(whole) = caps.get(0) else {
+            continue;
+        };
+        // Avoid rewriting shell parameter expansions like `${API_KEY:-fallback}` as unquoted `KEY:-fallback`.
+        if quote.is_none() && input[..whole.start()].ends_with("${") {
+            continue;
+        }
+        if !accept(val.as_str()) {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[written..whole.start()]);
+        if let Some(m1) = caps.get(1) {
+            buf.push_str(m1.as_str());
+        }
+        if let Some(m2) = caps.get(2) {
+            buf.push_str(m2.as_str());
+        }
+        if let Some(q) = quote {
+            buf.push(q);
+        }
+        buf.push_str(REDACTED_LITERAL);
+        if let Some(q) = quote {
+            buf.push(q);
+        }
+        if let Some(m4) = caps.get(4) {
+            buf.push_str(m4.as_str());
+        }
+        written = whole.end();
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[written..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
     if input.is_empty() || !REDACTOR.prefilter.is_match(input) {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     // Run the full ordered rule chain once any rule matches so cascading rewrites stay identical.
     let mut current: Cow<'_, str> = Cow::Borrowed(input);
@@ -90,7 +235,26 @@ pub fn redact_secrets(input: &str) -> String {
             current = Cow::Owned(replaced);
         }
     }
-    current.into_owned()
+    for (regex, quote, is_unquoted) in [
+        (&REDACTOR.assign_double_quoted, Some('"'), false),
+        (&REDACTOR.assign_single_quoted, Some('\''), false),
+        (&REDACTOR.assign_unquoted, None, true),
+    ] {
+        let next = if is_unquoted {
+            replace_filtered(regex, &current, should_redact_unquoted, None)
+        } else {
+            let q = quote.unwrap_or('"');
+            replace_filtered(regex, &current, |v| should_redact_quoted(v, q), Some(q))
+        };
+        if let Cow::Owned(replaced) = next {
+            current = Cow::Owned(replaced);
+        }
+    }
+    current
+}
+
+pub fn redact_secrets(input: &str) -> String {
+    redact_secrets_cow(input).into_owned()
 }
 
 #[cfg(test)]
@@ -306,5 +470,77 @@ mod tests {
         );
         let out_trunc = redact_secrets(truncated_encrypted);
         assert_eq!(out_trunc, "[REDACTED_PRIVATE_KEY]\n");
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RedactCorpus {
+        must_redact: Vec<MustRedactCase>,
+        must_preserve: Vec<MustPreserveCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MustRedactCase {
+        name: String,
+        input: String,
+        expected: String,
+        leaked_substrings: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MustPreserveCase {
+        name: String,
+        input: String,
+    }
+
+    #[test]
+    fn rule15_corpus_blocks_leaks_and_preserves_code_expressions() {
+        let corpus: RedactCorpus =
+            serde_json::from_str(include_str!("../../tests/fixtures/redact_corpus.json"))
+                .expect("valid tests/fixtures/redact_corpus.json");
+
+        for case in &corpus.must_redact {
+            let out = redact_secrets(&case.input);
+            assert_eq!(
+                out, case.expected,
+                "must_redact case '{}' failed",
+                case.name
+            );
+            for leak in &case.leaked_substrings {
+                assert!(
+                    !out.contains(leak),
+                    "must_redact case '{}' leaked '{}': {}",
+                    case.name,
+                    leak,
+                    out
+                );
+            }
+            assert_eq!(
+                redact_secrets(&out),
+                out,
+                "must_redact case '{}' not idempotent",
+                case.name
+            );
+        }
+
+        for case in &corpus.must_preserve {
+            let out = redact_secrets_cow(&case.input);
+            assert_eq!(
+                out.as_ref(),
+                case.input,
+                "must_preserve case '{}' was redacted: {}",
+                case.name,
+                out
+            );
+            assert!(
+                matches!(out, Cow::Borrowed(_)),
+                "must_preserve case '{}' allocated unnecessarily",
+                case.name
+            );
+        }
+
+        assert!(matches!(
+            redact_secrets_cow("let password = config.password;"),
+            Cow::Borrowed(_)
+        ));
     }
 }
