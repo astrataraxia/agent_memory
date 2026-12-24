@@ -174,6 +174,7 @@ impl OpenCodeAdapter {
                     && cur.file_mtime_ms == max_updated
                     && cur.byte_offset == fp.msg_count
                     && cur.line_number == fp.part_count
+                    && cur.file_size == fp.data_len
                 {
                     continue;
                 }
@@ -187,7 +188,7 @@ impl OpenCodeAdapter {
                 byte_offset: fp.msg_count,
                 line_number: fp.part_count,
                 file_mtime_ms: max_updated,
-                file_size: 0,
+                file_size: fp.data_len,
                 head_sha: None,
                 tail_sha: None,
             };
@@ -222,6 +223,7 @@ struct SessionFingerprint {
     part_updated: i64,
     msg_count: u64,
     part_count: u64,
+    data_len: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -329,7 +331,7 @@ fn load_session_fingerprints(conn: &Connection) -> Result<HashMap<String, Sessio
     let mut map: HashMap<String, SessionFingerprint> = HashMap::new();
 
     let mut msg_stmt = conn.prepare(
-        "SELECT session_id, COALESCE(MAX(time_updated), 0), COUNT(*)
+        "SELECT session_id, COALESCE(MAX(time_updated), 0), COUNT(*), COALESCE(SUM(LENGTH(data)), 0)
          FROM session_message
          GROUP BY session_id",
     )?;
@@ -338,17 +340,19 @@ fn load_session_fingerprints(conn: &Connection) -> Result<HashMap<String, Sessio
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
         ))
     })?;
     for row in msg_rows {
-        let (session_id, updated, count) = row?;
+        let (session_id, updated, count, len) = row?;
         let entry = map.entry(session_id).or_default();
         entry.msg_updated = updated;
         entry.msg_count = count.max(0) as u64;
+        entry.data_len = entry.data_len.saturating_add(len.max(0) as u64);
     }
 
     let mut part_stmt = conn.prepare(
-        "SELECT session_id, COALESCE(MAX(time_updated), 0), COUNT(*)
+        "SELECT session_id, COALESCE(MAX(time_updated), 0), COUNT(*), COALESCE(SUM(LENGTH(data)), 0)
          FROM session_part
          GROUP BY session_id",
     )?;
@@ -357,13 +361,15 @@ fn load_session_fingerprints(conn: &Connection) -> Result<HashMap<String, Sessio
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
         ))
     })?;
     for row in part_rows {
-        let (session_id, updated, count) = row?;
+        let (session_id, updated, count, len) = row?;
         let entry = map.entry(session_id).or_default();
         entry.part_updated = updated;
         entry.part_count = count.max(0) as u64;
+        entry.data_len = entry.data_len.saturating_add(len.max(0) as u64);
     }
 
     Ok(map)

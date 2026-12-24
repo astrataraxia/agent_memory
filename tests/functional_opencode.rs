@@ -325,3 +325,38 @@ fn opencode_redacts_session_title_and_keeps_thinking_metadata_with_self_memory_t
     assert!(meta.contains("anthropic/claude-4"));
     assert!(meta.contains("\"input_tokens\":99"));
 }
+
+#[test]
+fn opencode_detects_same_millisecond_in_place_part_edit() {
+    let env = FixtureEnv::new();
+    let conn = seed_opencode_fixture(&env);
+    let mut storage = env.open_storage();
+
+    let r1 = env.sync_all(&mut storage);
+    assert_eq!(r1.files_synced, 2);
+    assert_eq!(search_ids(&storage, "OPENCODE_FIXTURE_ASSISTANT").len(), 1);
+
+    // Update part content in place without bumping time_updated on any table.
+    let updated_text = json!({
+        "type": "text",
+        "text": "SAME_MS_EDIT_OPENCODE_LONGER_PAYLOAD"
+    })
+    .to_string();
+    conn.execute(
+        "UPDATE session_part SET data = ?1 WHERE message_id = 'msg_text' AND ordinal = 0",
+        params![updated_text],
+    )
+    .unwrap();
+    drop(conn);
+
+    let r2 = env.sync_all(&mut storage);
+    assert_eq!(r2.files_synced, 1);
+    assert!(search_ids(&storage, "OPENCODE_FIXTURE_ASSISTANT").is_empty());
+    assert_eq!(
+        search_ids(&storage, "SAME_MS_EDIT_OPENCODE_LONGER_PAYLOAD").len(),
+        1
+    );
+
+    let r3 = env.sync_all(&mut storage);
+    assert_eq!(r3.files_synced, 0);
+}
