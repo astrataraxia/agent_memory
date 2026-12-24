@@ -29,47 +29,17 @@ Aligns the codebase with the closed-loop raw-log philosophy described in *The bi
 - Unified CLI and MCP through `MemoryService` (`src/service.rs`) and decomposed `execute_search` around `MatchPlan`.
 - Fixed BM25 score leakage in hybrid `OR` queries and applied symmetric title boost on explicit `OR` queries.
 
-### Unreleased (`main`, post-`v1.0.1`)
-- Hardened read-only SQL authorizer, fixed edge bugs across search/ingest/MCP, and unified shared contracts (`38109d3`).
-- Optimized storage queries, ingest pipeline, usage metrics, and MCP hot paths (`43c1c9a`, `2aeb267`).
+### v1.0.3 — Hardening, Correctness & Zero-Copy Ingest (Released)
+- Hardened `query_sql` read-only guard with a SQLite parser-level authorizer and `SQLITE_LIMIT_ATTACHED = 0`, fixed edge bugs, unified shared contracts, and optimized storage/ingest/usage/MCP hot paths (`43c1c9a`, `2aeb267`, `38109d3`).
+- Added transactional schema `v6` migration with composite `idx_events_timestamp (timestamp DESC, id DESC)` and rejection of `user_version > SCHEMA_VERSION` (`9a6f1d7`).
+- Extended symmetric title boost to non-OR multi-term queries with zero `eval_search` regression (`4ca76d8`).
+- Scoped `usage_log` follow-up search linking strictly to matching `caller_agent` (`5d587e8`).
+- Refined secret redaction Rule 15 against a dedicated FP/FN corpus (`tests/fixtures/redact_corpus.json`) (`7ca98af`).
+- Added `SUM(LENGTH(data))` fingerprinting to detect OpenCode same-millisecond in-place edits (`832b08a`).
+- Chained zero-copy `Cow<'_, str>` text processing across Antigravity and OpenCode ingest adapters (`0ca45f2`).
 
 ## Next Milestones
-
-### v1.0.2 — Storage & Search Correctness (Audit Backlog)
-1. **Schema `v6` migration bundle (`src/storage/mod.rs`)**
-   - Wrap any future non-idempotent migrations in explicit transactions (`BEGIN ... PRAGMA user_version = N; COMMIT`).
-   - Extend `idx_events_timestamp` to `(timestamp DESC, id DESC)` so recent-sort queries avoid temp B-tree tie-break sorting.
-   - Reject databases with `user_version > SCHEMA_VERSION` instead of silently skipping migrations.
-2. **Search ranking evaluation — symmetric title boost (`src/storage/query.rs`)**
-   - Evaluate extending title boost on non-OR multi-term queries from the first token only to up to `MAX_TITLE_BOOST_TERMS` tokens (matching explicit OR), gated on `tests/eval_search.rs` Recall@1 / MRR benchmarks.
-3. **Usage follow-up cross-agent linking policy (`src/storage/usage.rs`)**
-   - Decide product policy on whether `find_recent_matching_search` should link follow-ups across different `caller_agent` values (e.g., MCP search followed by CLI detail) or scope strictly to matching `caller_agent`.
-
-### v1.0.3 — Ingest Safety, Accuracy & Performance (Audit Backlog)
-1. **Secret redaction Rule 15 tuning with dedicated corpus (`src/ingest/redact.rs`)**
-   - Build a false-positive / false-negative corpus before refining generic assignment redaction (reducing code false positives such as `let password = config.password;` while supporting quoted values containing `()` or leading `$` without introducing secret leaks).
-2. **OpenCode same-millisecond in-place edit detection (`src/ingest/opencode.rs`)**
-   - If same-ms in-place part content mutations are observed in practice, include `SUM(LENGTH(data))` in the OpenCode cursor's `file_size` fingerprint (triggers a one-time idempotent resync of existing OpenCode cursors).
-3. **Zero-copy `Cow<'_, str>` ingest text pipeline (`src/text.rs`, `src/ingest/truncate.rs`, `src/ingest/mod.rs`)**
-   - Chain `normalize_newlines` → `strip_base64_noise` → `maybe_redact` via `Cow<'_, str>` to eliminate remaining intermediate `String` copies on clean events if ingest profiling justifies the API churn.
-
-### v1.1.0 — Multi-agent Ingest Expansion (Planned)
-- Extract a `Source` trait in `src/ingest/` (discover, parse incrementally, normalize to `Event`) with a store-backed sync hook for database sources (Antigravity and OpenCode V2 become implementations).
-- Add parsers in order of log-format stability (each with anonymized fixture logs and functional tests; unknown record types are skipped and counted, never fatal):
-  1. Codex CLI (`~/.codex/sessions/**/*.jsonl`)
-  2. Claude Code (`~/.claude/projects/**/*.jsonl`)
-  3. Gemini CLI
-  4. Grok (format must be confirmed from real logs first)
-- Project identity across agents: normalize `cwd`/repo root so the same project links up across tools.
-- Add `agent-memory sources` CLI command to list detected agents and their sync state.
-
-## Later Hardening Backlog
-- Better secret detection (gitleaks-grade rules), retroactive re-scan command.
-- Retention policy (per project/agent), auto-prune derived data.
-- Optional DB encryption (SQLCipher) and explicit export/import for moving between machines.
-
-## On Hold
-- **Semantic search:** explicitly deferred unless `v1.0.0` Phase 4 benchmark data proves FTS5 + `query_sql` has an insurmountable bottleneck. If revisited: opt-in Cargo feature (`semantic`) with local multilingual embeddings + `sqlite-vec`, merged with FTS5 via RRF, rebuildable from raw events via `reindex --embeddings`, keeping the default binary dependency-free.
+No upcoming milestones currently scheduled.
 
 ## Non-goals
 Cloud sync service, replacing raw logs with summaries, open-loop automatic fact-extraction/pre-classification pipelines, premature vector-DB/embedding layers, becoming a general agent framework.

@@ -3,6 +3,26 @@
 All notable changes to this project are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [SemVer](https://semver.org/).
 
+## [1.0.3] - 2026-12-24
+
+Storage, search, redaction, and security hardening release consolidating all post-`v1.0.1` audit fixes and deferred `v1.0.2`/`v1.0.3` items.
+
+### Added
+- **Transactional SQLite schema `v6` migration (`src/storage/mod.rs`)**: Wrapped migrations in explicit transactions via `run_migration_sql`, upgraded `idx_events_timestamp` to `(timestamp DESC, id DESC)` to eliminate temp B-tree tie-break sorting on recent-sort queries, and rejected databases with `user_version > SCHEMA_VERSION`.
+- **Redaction FP/FN test corpus (`tests/fixtures/redact_corpus.json`)**: Added 14 `must_redact` and 22 `must_preserve` cases validating Rule 15 assignment tuning and idempotency.
+- **Zero-copy `Cow<'_, str>` text helpers**: Added `normalize_newlines_cow` (`src/text.rs`), `strip_base64_noise_cow` and `truncate_head_tail_cow` (`src/ingest/truncate.rs`, keeping `std`-only Kani compatibility), `redact_secrets_cow` (`src/ingest/redact.rs`), and `clean_cow_text` / `clean_event_text` (`src/ingest/mod.rs`).
+
+### Changed
+- **Symmetric title boost on non-OR multi-term queries**: Removed the first-token-only branch in `append_title_boost` so non-OR multi-term queries match explicit `OR` queries (up to `MAX_TITLE_BOOST_TERMS` terms), with zero regression on `tests/eval_search.rs` (`Recall@1=0.767`, `Recall@3=1.000`, `Recall@5=1.000`, `MRR=0.872`).
+- **Zero-copy ingest pipeline**: Chained `Cow<'_, str>` transforms across Antigravity and OpenCode adapters and removed duplicated private `normalize_newlines_cow` helpers.
+- **Hot-path optimizations**: Optimized storage queries, batched event detail lookups, usage metrics, ingest pipeline, and MCP handlers; unified shared contracts and applied `cargo fmt` across the repository.
+
+### Fixed
+- **Hardened `query_sql` read-only guard**: Added a SQLite parser-level authorizer and `SQLITE_LIMIT_ATTACHED = 0`, blocking quoted `pragma_*` table-valued functions, `ATTACH`, and writes/DDL even if lexical validation is bypassed.
+- **Refined Rule 15 assignment secret redaction**: Split into quoted and unquoted filtered passes — redacts quoted secrets containing `()` or leading `$` while preserving code member/path expressions (`config.password`, `Config::default`, `ctx->password`) and shell env refs (`"$OPENAI_API_KEY"`, `"${API_KEY:-fallback}"`).
+- **Per-caller usage follow-up linking**: Scoped `find_recent_matching_search` to matching `caller_agent` so cross-agent follow-ups do not pollute attribution.
+- **OpenCode same-millisecond edit detection**: Included `SUM(LENGTH(data))` in OpenCode cursor fingerprinting (`file_size`) to catch in-place content edits without `time_updated` changes.
+
 ## [1.0.1] - 2026-12-23
 
 Search correctness and architectural cleanup release driven by real `usage_log` failure patterns and `ripwire` / `pstack` review.
@@ -55,6 +75,7 @@ Major architectural release aligning `agent-memory` with the closed-loop raw-log
 - CLI: `sync`, `search`, `context`, `detail`, `sessions`, `stats`, `compact`, `delete-session`.
 - Stdio MCP server (`agent-memory mcp`) with `search_memory`, `get_session_context`, `get_event_detail`, `list_recent_sessions`.
 
+[1.0.3]: https://github.com/astrataraxia/agent_memory/compare/v1.0.1...v1.0.3
 [1.0.1]: https://github.com/astrataraxia/agent_memory/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/astrataraxia/agent_memory/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/astrataraxia/agent_memory/releases/tag/v0.1.0
