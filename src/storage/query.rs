@@ -975,16 +975,6 @@ impl<'a> MatchPlan<'a> {
 }
 
 fn append_title_boost(base_sql: &mut String, bind_values: &mut Vec<Value>, parsed: &ParsedQuery) {
-    if parsed.or_branches.is_empty() {
-        if let Some(first_tok) = parsed.all_positive.first() {
-            base_sql.push_str(
-                " * CASE WHEN INSTR(LOWER(COALESCE(s.title, '')), LOWER(?)) > 0 THEN 1.2 ELSE 1.0 END",
-            );
-            bind_values.push(Value::Text(first_tok.clone()));
-        }
-        return;
-    }
-
     let mut seen: Vec<&str> = Vec::with_capacity(MAX_TITLE_BOOST_TERMS);
     for tok in &parsed.all_positive {
         if !seen.iter().any(|prev| prev.eq_ignore_ascii_case(tok)) {

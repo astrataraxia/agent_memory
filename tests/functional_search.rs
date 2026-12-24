@@ -1067,3 +1067,46 @@ fn explicit_or_hybrid_prevents_bm25_leak_and_supports_mixed_branch_and_title_boo
     assert_eq!(titled.hits[0].session_id, "sess-title-ko");
     assert!(titled.hits[0].score > titled.hits[1].score);
 }
+
+#[test]
+fn non_or_multi_term_query_applies_symmetric_title_boost() {
+    let env = FixtureEnv::new();
+    env.write_session_lines(
+        "sess-title-second",
+        &[user_line(0, "2026-12-22T00:00:00Z", "alpha beta notes")],
+    );
+    env.write_session_lines(
+        "sess-title-none",
+        &[user_line(0, "2026-12-22T00:00:00Z", "alpha beta notes")],
+    );
+    let mut storage = env.open_storage();
+    env.sync_all(&mut storage);
+    storage
+        .conn()
+        .execute(
+            "UPDATE sessions SET title = 'beta tuning' WHERE session_id = 'sess-title-second'",
+            [],
+        )
+        .unwrap();
+    storage
+        .conn()
+        .execute(
+            "UPDATE sessions SET title = 'general chat' WHERE session_id = 'sess-title-none'",
+            [],
+        )
+        .unwrap();
+
+    let res = storage
+        .search_with_meta(&SearchQuery {
+            query: "alpha beta".into(),
+            session_ids: Some(vec!["sess-title-second".into(), "sess-title-none".into()]),
+            max_per_session: None,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!res.relaxed_or);
+    assert_eq!(res.hits.len(), 2);
+    assert_eq!(res.hits[0].session_id, "sess-title-second");
+    assert!(res.hits[0].score > res.hits[1].score);
+}
