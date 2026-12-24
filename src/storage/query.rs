@@ -8,6 +8,8 @@ use crate::text::{normalize_cross_os_path, sanitize_single_line};
 use anyhow::{anyhow, Result};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, OptionalExtension};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::str::FromStr;
 
 const DEFAULT_SEARCH_LIMIT: usize = 10;
@@ -15,6 +17,116 @@ const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_CONTEXT_WINDOW: usize = 30;
 const MIN_CONTEXT_CHARS: usize = 500;
 const MAX_CONTEXT_CHARS: usize = 32_000;
+const DEFAULT_DETAIL_LIMIT: usize = 8_000;
+const MAX_DETAIL_LIMIT: usize = 64_000;
+const SQLITE_IN_CHUNK_SIZE: usize = 500;
+
+const EVENT_SELECT_COLUMNS: &str = "e.id, e.session_id, s.source_agent, e.external_id, e.seq, e.timestamp,
+                        e.role, e.event_type, e.tool_name, e.content, e.content_size,
+                        e.truncated, e.source_file, e.source_line, e.source_byte_offset, e.metadata_json";
+
+fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok(EventRow {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        source_agent: r.get(2)?,
+        external_id: r.get(3)?,
+        seq: r.get(4)?,
+        timestamp: r.get(5)?,
+        role: parse_db_enum(6, r.get(6)?)?,
+        event_type: parse_db_enum(7, r.get(7)?)?,
+        tool_name: r.get(8)?,
+        content: r.get(9)?,
+        content_size: r.get(10)?,
+        truncated: r.get::<_, i64>(11)? != 0,
+        source_file: r.get(12)?,
+        source_line: r.get(13)?,
+        source_byte_offset: r.get(14)?,
+        metadata_json: r.get(15)?,
+    })
+}
+
+fn slice_chars_one_pass(text: &str, offset: usize, limit: usize) -> (String, usize, usize) {
+    let end_char = offset.saturating_add(limit);
+    let mut start_byte = text.len();
+    let mut end_byte = text.len();
+    let mut total_chars = 0usize;
+
+    for (idx, (byte_idx, _)) in text.char_indices().enumerate() {
+        if idx == offset {
+            start_byte = byte_idx;
+        }
+        if idx == end_char {
+            end_byte = byte_idx;
+        }
+        total_chars = idx + 1;
+    }
+
+    let returned_chars = total_chars.saturating_sub(offset).min(limit);
+    (
+        text[start_byte..end_byte].to_string(),
+        returned_chars,
+        total_chars,
+    )
+}
+
+pub fn build_event_detail<F>(
+    row: &EventRow,
+    offset: usize,
+    limit: usize,
+    load_full_from_source: bool,
+    source_loader: F,
+) -> EventDetailResult
+where
+    F: FnOnce(&str, Option<i64>, Option<i64>) -> Option<String>,
+{
+    let mut loaded_from_source = false;
+    let full_content: Cow<'_, str> = if load_full_from_source && row.truncated {
+        match row
+            .source_file
+            .as_deref()
+            .and_then(|file| source_loader(file, row.source_byte_offset, row.source_line))
+        {
+            Some(raw) => {
+                loaded_from_source = true;
+                Cow::Owned(raw)
+            }
+            None => Cow::Borrowed(&row.content),
+        }
+    } else {
+        Cow::Borrowed(&row.content)
+    };
+
+    let slice_limit = if limit == 0 {
+        DEFAULT_DETAIL_LIMIT
+    } else {
+        limit.min(MAX_DETAIL_LIMIT)
+    };
+    let (content, returned_chars, total_chars) =
+        slice_chars_one_pass(&full_content, offset, slice_limit);
+    let has_more = offset.saturating_add(returned_chars) < total_chars;
+
+    EventDetailResult {
+        id: row.id,
+        session_id: row.session_id.clone(),
+        source_agent: row.source_agent.clone(),
+        seq: row.seq,
+        timestamp: row.timestamp.clone(),
+        role: row.role,
+        event_type: row.event_type,
+        tool_name: row.tool_name.clone(),
+        content,
+        total_chars,
+        offset,
+        returned_chars,
+        has_more,
+        truncated_in_db: row.truncated,
+        loaded_from_source,
+        source_file: row.source_file.clone(),
+        source_line: row.source_line,
+        metadata_json: row.metadata_json.clone(),
+    }
+}
 
 fn parse_db_enum<T: FromStr>(col_idx: usize, raw: String) -> rusqlite::Result<T>
 where
@@ -222,39 +334,43 @@ impl Storage {
     }
 
     pub fn get_event(&self, event_id: i64) -> Result<Option<EventRow>> {
-        let row = self
-            .conn()
-            .query_row(
-                "SELECT e.id, e.session_id, s.source_agent, e.external_id, e.seq, e.timestamp,
-                        e.role, e.event_type, e.tool_name, e.content, e.content_size,
-                        e.truncated, e.source_file, e.source_line, e.source_byte_offset, e.metadata_json
+        let mut stmt = self.conn().prepare_cached(&format!(
+            "SELECT {EVENT_SELECT_COLUMNS}
+             FROM events e
+             JOIN sessions s ON s.session_id = e.session_id
+             WHERE e.id = ?1"
+        ))?;
+        let row = stmt.query_row(params![event_id], map_event_row).optional()?;
+        Ok(row)
+    }
+
+    pub fn get_events_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, EventRow>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut unique_ids = ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+
+        let mut out = HashMap::with_capacity(unique_ids.len());
+        for chunk in unique_ids.chunks(SQLITE_IN_CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {EVENT_SELECT_COLUMNS}
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
-                 WHERE e.id = ?1",
-                params![event_id],
-                |r| {
-                    Ok(EventRow {
-                        id: r.get(0)?,
-                        session_id: r.get(1)?,
-                        source_agent: r.get(2)?,
-                        external_id: r.get(3)?,
-                        seq: r.get(4)?,
-                        timestamp: r.get(5)?,
-                        role: parse_db_enum(6, r.get(6)?)?,
-                        event_type: parse_db_enum(7, r.get(7)?)?,
-                        tool_name: r.get(8)?,
-                        content: r.get(9)?,
-                        content_size: r.get(10)?,
-                        truncated: r.get::<_, i64>(11)? != 0,
-                        source_file: r.get(12)?,
-                        source_line: r.get(13)?,
-                        source_byte_offset: r.get(14)?,
-                        metadata_json: r.get(15)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+                 WHERE e.id IN ({placeholders})"
+            );
+            let mut stmt = self.conn().prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), map_event_row)?;
+            for row in rows {
+                let ev = row?;
+                out.insert(ev.id, ev);
+            }
+        }
+
+        Ok(out)
     }
 
     pub fn get_session_context(
@@ -427,52 +543,13 @@ impl Storage {
             .get_event(event_id)?
             .ok_or_else(|| anyhow!("event_id {} not found", event_id))?;
 
-        let mut loaded_from_source = false;
-        let full_content = if load_full_from_source && row.truncated {
-            if let Some(file) = row.source_file.as_deref() {
-                if let Some(raw) = source_loader(file, row.source_byte_offset, row.source_line) {
-                    loaded_from_source = true;
-                    raw
-                } else {
-                    row.content
-                }
-            } else {
-                row.content
-            }
-        } else {
-            row.content
-        };
-
-        let slice_limit = if limit == 0 { 8000 } else { limit.min(64_000) };
-        let total_chars = full_content.chars().count();
-        let content: String = full_content
-            .chars()
-            .skip(offset)
-            .take(slice_limit)
-            .collect();
-        let returned_chars = content.chars().count();
-        let has_more = offset.saturating_add(returned_chars) < total_chars;
-
-        Ok(EventDetailResult {
-            id: row.id,
-            session_id: row.session_id,
-            source_agent: row.source_agent,
-            seq: row.seq,
-            timestamp: row.timestamp,
-            role: row.role,
-            event_type: row.event_type,
-            tool_name: row.tool_name,
-            content,
-            total_chars,
+        Ok(build_event_detail(
+            &row,
             offset,
-            returned_chars,
-            has_more,
-            truncated_in_db: row.truncated,
-            loaded_from_source,
-            source_file: row.source_file,
-            source_line: row.source_line,
-            metadata_json: row.metadata_json,
-        })
+            limit,
+            load_full_from_source,
+            source_loader,
+        ))
     }
 
     pub fn list_sessions(&self, q: &ListSessionsQuery) -> Result<Vec<SessionSummary>> {
@@ -1595,5 +1672,73 @@ mod tests {
         assert_eq!(solo.events[0].id, 8);
         assert!(solo.events[0].is_anchor);
         assert!(solo.events[0].content.chars().count() <= 500);
+    }
+
+    #[test]
+    fn slice_chars_one_pass_handles_utf8_and_bounds() {
+        assert_eq!(slice_chars_one_pass("", 0, 10), (String::new(), 0, 0));
+        assert_eq!(
+            slice_chars_one_pass("한글abc", 1, 2),
+            ("글a".to_string(), 2, 5)
+        );
+        assert_eq!(
+            slice_chars_one_pass("한글abc", 2, 0),
+            (String::new(), 0, 5)
+        );
+        assert_eq!(
+            slice_chars_one_pass("한글abc", 99, 10),
+            (String::new(), 0, 5)
+        );
+        assert_eq!(
+            slice_chars_one_pass("한글abc", usize::MAX, 10),
+            (String::new(), 0, 5)
+        );
+    }
+
+    #[test]
+    fn get_events_by_ids_handles_empty_dedup_missing_and_chunking() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        assert!(storage.get_events_by_ids(&[]).unwrap().is_empty());
+
+        let session = SessionRecord {
+            session_id: "s-batch".into(),
+            source_agent: "antigravity".into(),
+            session_kind: None,
+            parent_session_id: None,
+            project_path: None,
+            title: Some("배치 조회".into()),
+            started_at: "2026-12-07T00:00:00Z".into(),
+            updated_at: "2026-12-07T00:10:00Z".into(),
+        };
+        let events: Vec<EventInput> = (0..505)
+            .map(|i| EventInput {
+                session_id: "s-batch".into(),
+                external_id: format!("batch:{}", i),
+                seq: i,
+                timestamp: "2026-12-07T00:00:00Z".into(),
+                role: Role::Assistant,
+                event_type: EventType::Message,
+                tool_name: None,
+                content: format!("event-{}", i),
+                content_size: 8,
+                truncated: false,
+                source_file: None,
+                source_line: None,
+                source_byte_offset: None,
+                metadata_json: None,
+            })
+            .collect();
+        storage.write_batch(Some(&session), &events, None).unwrap();
+
+        let mut query_ids: Vec<i64> = (1..=505).collect();
+        query_ids.push(1);
+        query_ids.push(505);
+        query_ids.push(999_999);
+
+        let map = storage.get_events_by_ids(&query_ids).unwrap();
+        assert_eq!(map.len(), 505);
+        assert_eq!(map[&1].content, "event-0");
+        assert_eq!(map[&505].content, "event-504");
+        assert!(!map.contains_key(&999_999));
     }
 }

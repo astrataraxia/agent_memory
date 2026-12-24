@@ -4,9 +4,14 @@ use crate::domain::{
     SessionContextResult, SessionSummary, SqlQueryOptions, SqlQueryResult, SyncReport,
 };
 use crate::ingest;
+use crate::storage::query::build_event_detail;
 use crate::storage::Storage;
 use anyhow::Result;
 use std::time::{Duration, Instant};
+
+const MIN_BATCH_DETAIL_BUDGET: usize = 1_000;
+const MAX_BATCH_DETAIL_BUDGET: usize = 64_000;
+const MIN_BATCH_PER_ITEM_CHARS: usize = 500;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextRequest {
@@ -96,17 +101,23 @@ impl<'a> MemoryService<'a> {
         Ok(ctx)
     }
 
+    fn load_source_content(
+        &self,
+        file: &str,
+        byte_offset: Option<i64>,
+        line: Option<i64>,
+    ) -> Option<String> {
+        ingest::read_raw_content_from_source(file, byte_offset, line, self.cfg.redact_secrets)
+    }
+
     pub fn event_detail(&self, tool_name: &str, req: DetailRequest) -> Result<EventDetailResult> {
         let t0 = Instant::now();
-        let redact = self.cfg.redact_secrets;
         let detail = self.storage.get_event_detail(
             req.event_id,
             req.offset,
             req.limit,
             req.full,
-            |file, byte_offset, line| {
-                ingest::read_raw_content_from_source(file, byte_offset, line, redact)
-            },
+            |file, byte_offset, line| self.load_source_content(file, byte_offset, line),
         )?;
         if self.cfg.usage_metrics {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -132,25 +143,21 @@ impl<'a> MemoryService<'a> {
             return Ok(Vec::new());
         }
         let t0 = Instant::now();
-        let redact = self.cfg.redact_secrets;
-        let per_item_limit = (total_budget.clamp(1_000, 64_000) / ids.len()).max(500);
+        let per_item_limit = (total_budget.clamp(MIN_BATCH_DETAIL_BUDGET, MAX_BATCH_DETAIL_BUDGET)
+            / ids.len())
+            .max(MIN_BATCH_PER_ITEM_CHARS);
+        let rows = self.storage.get_events_by_ids(ids)?;
         let mut items = Vec::with_capacity(ids.len());
         let mut found_count = 0usize;
 
         for &id in ids {
-            if self.storage.get_event(id)?.is_none() {
+            let Some(row) = rows.get(&id) else {
                 items.push(BatchDetailItem::NotFound(id));
                 continue;
-            }
-            let detail = self.storage.get_event_detail(
-                id,
-                0,
-                per_item_limit,
-                full,
-                |file, byte_offset, line| {
-                    ingest::read_raw_content_from_source(file, byte_offset, line, redact)
-                },
-            )?;
+            };
+            let detail = build_event_detail(row, 0, per_item_limit, full, |f, off, ln| {
+                self.load_source_content(f, off, ln)
+            });
             found_count += 1;
             items.push(BatchDetailItem::Found(Box::new(detail)));
         }
@@ -312,10 +319,12 @@ mod tests {
         assert!(detail.content.contains("facade"));
 
         let batch = svc
-            .event_details_batch("get_event_detail", &[id, 9999], 4000, false)
+            .event_details_batch("get_event_detail", &[id, id, 9999], 4000, false)
             .unwrap();
+        assert_eq!(batch.len(), 3);
         assert!(matches!(batch[0], BatchDetailItem::Found(_)));
-        assert!(matches!(batch[1], BatchDetailItem::NotFound(9999)));
+        assert!(matches!(batch[1], BatchDetailItem::Found(_)));
+        assert!(matches!(batch[2], BatchDetailItem::NotFound(9999)));
 
         let sessions = svc
             .list_sessions("list_recent_sessions", &ListSessionsQuery::default())

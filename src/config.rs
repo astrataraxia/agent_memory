@@ -8,6 +8,21 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MAX_TOOL_RESULT_BYTES: usize = 16 * 1024;
 pub const DEFAULT_LAZY_SYNC_BUDGET_MS: u64 = 1500;
 
+const ENV_CONFIG_PATH: &str = "AGENT_MEMORY_CONFIG";
+const ENV_DB_PATH: &str = "AGENT_MEMORY_DB";
+const ENV_ANTIGRAVITY_HOME: &str = "ANTIGRAVITY_HOME";
+const ENV_OPENCODE_HOME: &str = "OPENCODE_HOME";
+const ENV_MAX_TOOL_BYTES: &str = "AGENT_MEMORY_MAX_TOOL_BYTES";
+const ENV_SYNC_BUDGET_MS: &str = "AGENT_MEMORY_SYNC_BUDGET_MS";
+const ENV_REDACT_SECRETS: &str = "AGENT_MEMORY_REDACT_SECRETS";
+const ENV_USAGE_METRICS: &str = "AGENT_MEMORY_USAGE_METRICS";
+
+const APP_DIR_NAME: &str = "agent-memory";
+const APP_DOT_DIR_NAME: &str = ".agent-memory";
+const DEFAULT_DB_FILENAME: &str = "memory.db";
+const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
+const OPENCODE_DIR_NAME: &str = "opencode";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct FileConfig {
     db_path: Option<PathBuf>,
@@ -67,7 +82,7 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let cfg_path = get_env("AGENT_MEMORY_CONFIG")
+        let cfg_path = get_env(ENV_CONFIG_PATH)
             .map(PathBuf::from)
             .or_else(default_config_path_without_env);
         let file_cfg = match cfg_path {
@@ -76,36 +91,36 @@ impl Config {
         };
 
         let db_path = db_override
-            .or_else(|| get_env("AGENT_MEMORY_DB").map(PathBuf::from))
+            .or_else(|| get_env(ENV_DB_PATH).map(PathBuf::from))
             .or(file_cfg.db_path)
             .unwrap_or_else(default_db_path);
 
         let antigravity_home = antigravity_override
-            .or_else(|| get_env("ANTIGRAVITY_HOME").map(PathBuf::from))
+            .or_else(|| get_env(ENV_ANTIGRAVITY_HOME).map(PathBuf::from))
             .or(file_cfg.antigravity_home)
             .unwrap_or_else(default_antigravity_home);
 
         let opencode_home = opencode_override
-            .or_else(|| get_env("OPENCODE_HOME").map(PathBuf::from))
+            .or_else(|| get_env(ENV_OPENCODE_HOME).map(PathBuf::from))
             .or(file_cfg.opencode_home)
             .unwrap_or_else(default_opencode_home);
 
-        let max_tool_result_bytes = get_env("AGENT_MEMORY_MAX_TOOL_BYTES")
+        let max_tool_result_bytes = get_env(ENV_MAX_TOOL_BYTES)
             .and_then(|v| v.parse::<usize>().ok())
             .or(file_cfg.max_tool_result_bytes)
             .unwrap_or(DEFAULT_MAX_TOOL_RESULT_BYTES);
 
-        let lazy_sync_budget_ms = get_env("AGENT_MEMORY_SYNC_BUDGET_MS")
+        let lazy_sync_budget_ms = get_env(ENV_SYNC_BUDGET_MS)
             .and_then(|v| v.parse::<u64>().ok())
             .or(file_cfg.lazy_sync_budget_ms)
             .unwrap_or(DEFAULT_LAZY_SYNC_BUDGET_MS);
 
-        let redact_secrets = get_env("AGENT_MEMORY_REDACT_SECRETS")
+        let redact_secrets = get_env(ENV_REDACT_SECRETS)
             .and_then(|v| parse_env_bool(&v))
             .or(file_cfg.redact_secrets)
             .unwrap_or(true);
 
-        let usage_metrics = get_env("AGENT_MEMORY_USAGE_METRICS")
+        let usage_metrics = get_env(ENV_USAGE_METRICS)
             .and_then(|v| parse_env_bool(&v))
             .or(file_cfg.usage_metrics)
             .unwrap_or(true);
@@ -132,7 +147,7 @@ impl Config {
         let opencode_home = antigravity_home
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("opencode"))
+            .map(|p| p.join(OPENCODE_DIR_NAME))
             .unwrap_or_else(|| PathBuf::from("__missing_opencode_home__"));
         Self {
             db_path,
@@ -149,33 +164,32 @@ impl Config {
 
 pub fn default_db_path() -> PathBuf {
     if let Some(data_dir) = dirs::data_local_dir() {
-        data_dir.join("agent-memory").join("memory.db")
+        data_dir.join(APP_DIR_NAME).join(DEFAULT_DB_FILENAME)
     } else if let Some(home) = dirs::home_dir() {
-        home.join(".agent-memory").join("memory.db")
+        home.join(APP_DOT_DIR_NAME).join(DEFAULT_DB_FILENAME)
     } else {
-        PathBuf::from("memory.db")
+        PathBuf::from(DEFAULT_DB_FILENAME)
     }
 }
 
 fn default_config_path_without_env() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("agent-memory").join("config.toml"))
+    dirs::config_dir().map(|d| d.join(APP_DIR_NAME).join(DEFAULT_CONFIG_FILENAME))
 }
 
 pub fn default_antigravity_home() -> PathBuf {
-    if let Some(home) = dirs::home_dir() {
-        home.join(".gemini").join("antigravity")
-    } else {
-        PathBuf::from(".gemini").join("antigravity")
+    let rel = Path::new(".gemini").join("antigravity");
+    match dirs::home_dir() {
+        Some(home) => home.join(rel),
+        None => rel,
     }
 }
 
 pub fn default_opencode_home() -> PathBuf {
-    if let Some(data_dir) = dirs::data_local_dir() {
-        data_dir.join("opencode")
-    } else if let Some(home) = dirs::home_dir() {
-        home.join(".local").join("share").join("opencode")
-    } else {
-        PathBuf::from("opencode")
+    let base = dirs::data_local_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")));
+    match base {
+        Some(dir) => dir.join(OPENCODE_DIR_NAME),
+        None => PathBuf::from(OPENCODE_DIR_NAME),
     }
 }
 
@@ -265,7 +279,7 @@ exclude_sessions = ["s1"]
         let cfg_path = f.path().to_string_lossy().into_owned();
 
         let env_file: HashMap<&str, String> =
-            HashMap::from([("AGENT_MEMORY_CONFIG", cfg_path.clone())]);
+            HashMap::from([(ENV_CONFIG_PATH, cfg_path.clone())]);
         let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
         assert_eq!(c1.db_path, PathBuf::from("file_db.sqlite"));
         assert_eq!(c1.antigravity_home, PathBuf::from("file_ag"));
@@ -276,13 +290,13 @@ exclude_sessions = ["s1"]
         assert!(c1.exclude_sessions.contains("s1"));
 
         let env_override: HashMap<&str, String> = HashMap::from([
-            ("AGENT_MEMORY_CONFIG", cfg_path.clone()),
-            ("AGENT_MEMORY_DB", "env_db.sqlite".into()),
-            ("ANTIGRAVITY_HOME", "env_ag".into()),
-            ("OPENCODE_HOME", "env_oc".into()),
-            ("AGENT_MEMORY_MAX_TOOL_BYTES", "not_a_num".into()),
-            ("AGENT_MEMORY_SYNC_BUDGET_MS", "4500".into()),
-            ("AGENT_MEMORY_REDACT_SECRETS", "true".into()),
+            (ENV_CONFIG_PATH, cfg_path.clone()),
+            (ENV_DB_PATH, "env_db.sqlite".into()),
+            (ENV_ANTIGRAVITY_HOME, "env_ag".into()),
+            (ENV_OPENCODE_HOME, "env_oc".into()),
+            (ENV_MAX_TOOL_BYTES, "not_a_num".into()),
+            (ENV_SYNC_BUDGET_MS, "4500".into()),
+            (ENV_REDACT_SECRETS, "true".into()),
         ]);
         let c2 = Config::load_with_env(None, None, |k| env_override.get(k).cloned()).unwrap();
         assert_eq!(c2.db_path, PathBuf::from("env_db.sqlite"));
@@ -294,9 +308,9 @@ exclude_sessions = ["s1"]
 
         for falsy in ["0", "FALSE", "no"] {
             let env_falsy: HashMap<&str, String> = HashMap::from([
-                ("AGENT_MEMORY_CONFIG", "non_existent_cfg_999.toml".into()),
-                ("AGENT_MEMORY_DB", "env_db.sqlite".into()),
-                ("AGENT_MEMORY_REDACT_SECRETS", falsy.into()),
+                (ENV_CONFIG_PATH, "non_existent_cfg_999.toml".into()),
+                (ENV_DB_PATH, "env_db.sqlite".into()),
+                (ENV_REDACT_SECRETS, falsy.into()),
             ]);
             let c3 = Config::load_with_env_and_opencode(
                 Some(PathBuf::from("cli_db.sqlite")),
@@ -314,7 +328,7 @@ exclude_sessions = ["s1"]
         }
 
         let env_missing: HashMap<&str, String> =
-            HashMap::from([("AGENT_MEMORY_CONFIG", "non_existent_cfg_999.toml".into())]);
+            HashMap::from([(ENV_CONFIG_PATH, "non_existent_cfg_999.toml".into())]);
         let c4 = Config::load_with_env(None, None, |k| env_missing.get(k).cloned()).unwrap();
         assert_eq!(c4.db_path, default_db_path());
         assert_eq!(c4.antigravity_home, default_antigravity_home());
@@ -332,24 +346,21 @@ exclude_sessions = ["s1"]
         let cfg_path = f.path().to_string_lossy().into_owned();
 
         let env_file: HashMap<&str, String> =
-            HashMap::from([("AGENT_MEMORY_CONFIG", cfg_path.clone())]);
+            HashMap::from([(ENV_CONFIG_PATH, cfg_path.clone())]);
         let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
         assert!(!c1.usage_metrics);
 
         let env_override: HashMap<&str, String> = HashMap::from([
-            ("AGENT_MEMORY_CONFIG", cfg_path),
-            ("AGENT_MEMORY_USAGE_METRICS", "true".into()),
+            (ENV_CONFIG_PATH, cfg_path),
+            (ENV_USAGE_METRICS, "true".into()),
         ]);
         let c2 = Config::load_with_env(None, None, |k| env_override.get(k).cloned()).unwrap();
         assert!(c2.usage_metrics);
 
         for bogus in ["", "   ", "typo", "maybe"] {
             let env_bogus: HashMap<&str, String> = HashMap::from([
-                (
-                    "AGENT_MEMORY_CONFIG",
-                    f.path().to_string_lossy().into_owned(),
-                ),
-                ("AGENT_MEMORY_USAGE_METRICS", bogus.into()),
+                (ENV_CONFIG_PATH, f.path().to_string_lossy().into_owned()),
+                (ENV_USAGE_METRICS, bogus.into()),
             ]);
             let c_fallback =
                 Config::load_with_env(None, None, |k| env_bogus.get(k).cloned()).unwrap();

@@ -1,5 +1,3 @@
-/// Normalizes CRLF (`\r\n`) and standalone CR (`\r`) into `\n`, and strips NUL (`\0`).
-/// All other characters (Korean, `<`, `>`, `\`, etc.) are preserved verbatim.
 pub fn normalize_newlines(text: &str) -> String {
     if !text.contains('\r') && !text.contains('\0') {
         return text.to_string();
@@ -22,8 +20,7 @@ pub fn normalize_newlines(text: &str) -> String {
     out
 }
 
-/// Flattens whitespace and control characters (`\r`, `\n`, `\t`, etc.) into single spaces
-/// so titles and snippets never break terminal rendering on any OS.
+/// Prevents titles and snippets from breaking terminal rendering on any OS.
 pub fn sanitize_single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_space = true;
@@ -46,13 +43,37 @@ pub fn sanitize_single_line(text: &str) -> String {
     out
 }
 
-/// Normalizes a file or directory path in an OS-independent way:
-/// trims whitespace/quotes, converts `\` to `/`, preserves leading `//` (UNC),
-/// uppercases Windows drive letters, and strips trailing `/` unless root.
+fn has_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_trailing_slashes(mut s: &str) -> &str {
+    while s.ends_with('/') {
+        let is_root_slash = s == "/";
+        let is_drive_root = s.len() == 3 && has_drive_prefix(s);
+        if is_root_slash || is_drive_root {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn is_antigravity_internal_path(path: &str) -> bool {
+    const NEEDLE: &[u8] = b"/.gemini/antigravity";
+    let bytes = path.as_bytes();
+    bytes.windows(NEEDLE.len()).enumerate().any(|(i, window)| {
+        window.eq_ignore_ascii_case(NEEDLE)
+            && matches!(bytes.get(i + NEEDLE.len()), None | Some(b'/'))
+    })
+}
+
 pub fn normalize_cross_os_path(raw: &str) -> String {
-    let mut current = raw.replace('\\', "/");
+    let replaced = raw.replace('\\', "/");
+    let mut slice = replaced.as_str();
     loop {
-        let trimmed = current.trim();
+        let trimmed = slice.trim();
         let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
             || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
         {
@@ -61,39 +82,28 @@ pub fn normalize_cross_os_path(raw: &str) -> String {
             trimmed
         };
 
-        let mut s = unquoted.to_string();
-        while s.ends_with('/') {
-            let is_root_slash = s == "/";
-            let is_drive_root = s.len() == 3
-                && s.as_bytes()[0].is_ascii_alphabetic()
-                && &s.as_bytes()[1..] == b":/";
-            if is_root_slash || is_drive_root {
-                break;
-            }
-            s.pop();
-        }
-
-        if s == current {
+        let next = strip_trailing_slashes(unquoted);
+        if next == slice {
             break;
         }
-        current = s;
+        slice = next;
     }
 
-    if current.is_empty() {
+    if slice.is_empty() {
         return String::new();
     }
 
-    let is_unc = current.starts_with("//");
+    let is_unc = slice.starts_with("//");
 
-    let mut collapsed = String::with_capacity(current.len());
+    let mut collapsed = String::with_capacity(slice.len());
     if is_unc {
         collapsed.push_str("//");
     }
 
     let rest = if is_unc {
-        current.trim_start_matches('/')
+        slice.trim_start_matches('/')
     } else {
-        current.as_str()
+        slice
     };
 
     let mut prev_slash = false;
@@ -109,39 +119,18 @@ pub fn normalize_cross_os_path(raw: &str) -> String {
         }
     }
 
-    let bytes = collapsed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let upper_drive = (bytes[0] as char).to_ascii_uppercase();
-        let mut with_drive = String::with_capacity(collapsed.len());
-        with_drive.push(upper_drive);
-        with_drive.push_str(&collapsed[1..]);
-        collapsed = with_drive;
+    if has_drive_prefix(&collapsed) {
+        collapsed[..1].make_ascii_uppercase();
     }
 
-    while collapsed.ends_with('/') {
-        let is_root_slash = collapsed == "/";
-        let is_drive_root = collapsed.len() == 3
-            && collapsed.as_bytes()[0].is_ascii_alphabetic()
-            && &collapsed.as_bytes()[1..] == b":/";
-        if is_root_slash || is_drive_root {
-            break;
-        }
-        collapsed.pop();
-    }
-
+    let final_len = strip_trailing_slashes(&collapsed).len();
+    collapsed.truncate(final_len);
     collapsed
 }
 
-/// Extracts a normalized project directory path from a file or directory argument,
-/// skipping internal Antigravity brain/config directories.
 pub fn extract_project_dir_cross_os(raw: &str, is_file_path: bool) -> Option<String> {
     let norm = normalize_cross_os_path(raw);
-    if norm.is_empty() {
-        return None;
-    }
-
-    let lower = norm.to_ascii_lowercase();
-    if lower.contains("/.gemini/antigravity/") || lower.ends_with("/.gemini/antigravity") {
+    if norm.is_empty() || is_antigravity_internal_path(&norm) {
         return None;
     }
 
@@ -157,7 +146,7 @@ pub fn extract_project_dir_cross_os(raw: &str, is_file_path: bool) -> Option<Str
                 } else {
                     None
                 }
-            } else if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+            } else if parent.len() == 2 && has_drive_prefix(parent) {
                 Some(format!("{}/", parent))
             } else {
                 Some(parent.to_string())
