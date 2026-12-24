@@ -9,11 +9,11 @@ use crate::domain::{
     TOOL_GET_SESSION_CONTEXT, TOOL_LIST_RECENT_SESSIONS, TOOL_QUERY_SQL, TOOL_SEARCH_MEMORY,
     UNTRUSTED_DATA_LEGACY_MARKER, UNTRUSTED_DATA_OPEN_PREFIX,
 };
-use crate::ingest::redact::redact_secrets;
-use crate::ingest::truncate::floor_char_boundary;
+use crate::ingest::redact::redact_secrets_cow;
+use crate::ingest::truncate::{floor_char_boundary, strip_base64_noise_cow};
 use crate::storage::writer::CursorRecord;
 use crate::storage::{Storage, IN_MEMORY_DB_PATH};
-use crate::text::{normalize_newlines, sanitize_single_line};
+use crate::text::{normalize_newlines_cow, sanitize_single_line};
 use anyhow::Result;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -130,12 +130,39 @@ pub fn default_adapters(cfg: &Config) -> Vec<IngestAdapter> {
     ]
 }
 
-pub(crate) fn maybe_redact(text: &str, enabled: bool) -> String {
-    if enabled {
-        redact_secrets(text)
-    } else {
-        text.to_string()
+fn apply_cow<'a>(text: Cow<'a, str>, f: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+    match f(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(s) => Cow::Owned(s),
     }
+}
+
+pub(crate) fn strip_base64_cow<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
+    apply_cow(text, strip_base64_noise_cow)
+}
+
+pub(crate) fn maybe_redact_cow<'a>(text: Cow<'a, str>, enabled: bool) -> Cow<'a, str> {
+    if !enabled {
+        return text;
+    }
+    apply_cow(text, redact_secrets_cow)
+}
+
+pub(crate) fn clean_cow_text<'a>(
+    text: Cow<'a, str>,
+    strip_base64: bool,
+    redact: bool,
+) -> Cow<'a, str> {
+    let no_b64 = if strip_base64 {
+        strip_base64_cow(text)
+    } else {
+        text
+    };
+    maybe_redact_cow(no_b64, redact)
+}
+
+pub(crate) fn clean_event_text<'a>(raw: &'a str, strip_base64: bool, redact: bool) -> Cow<'a, str> {
+    clean_cow_text(normalize_newlines_cow(raw), strip_base64, redact)
 }
 
 pub(crate) fn format_tool_call(name: &str, args: &Value) -> String {
@@ -146,7 +173,7 @@ pub(crate) fn format_tool_call(name: &str, args: &Value) -> String {
 pub(crate) fn derive_session_title(user_text: &str) -> String {
     // Only normalize full text when NUL bytes are present (NUL is removed rather than turned into a space).
     let text: Cow<'_, str> = if user_text.contains('\0') {
-        Cow::Owned(normalize_newlines(user_text))
+        normalize_newlines_cow(user_text)
     } else {
         Cow::Borrowed(user_text)
     };
@@ -1026,5 +1053,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(saved_cursor.line_number, DEADLINE_CHECK_LINE_INTERVAL);
+    }
+
+    #[test]
+    fn clean_event_text_is_zero_copy_when_clean_and_transforms_when_dirty() {
+        assert!(matches!(
+            clean_event_text("clean\nline", true, true),
+            Cow::Borrowed("clean\nline")
+        ));
+        let b64 = "A".repeat(600);
+        let dirty = format!("a\r\ndata:image/png;base64,{b64}\npassword=\"SuperSecret99\"");
+        let cleaned = clean_event_text(&dirty, true, true);
+        assert!(matches!(cleaned, Cow::Owned(_)));
+        assert!(!cleaned.contains('\r'));
+        assert!(cleaned.contains("[base64 omitted: 600 bytes]"));
+        assert!(cleaned.contains("password=\"[REDACTED]\""));
     }
 }

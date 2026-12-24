@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 const BASE64_MARKER: &str = "base64,";
@@ -62,8 +63,16 @@ pub fn truncate_head_tail(text: &str, max_bytes: usize) -> (String, bool) {
     (combined, true)
 }
 
+/// Truncates a `Cow<str>` to `max_bytes` without copying when no truncation is needed.
+pub(crate) fn truncate_head_tail_cow(text: Cow<'_, str>, max_bytes: usize) -> (String, bool) {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return (text.into_owned(), false);
+    }
+    truncate_head_tail(&text, max_bytes)
+}
+
 /// Strips massive inline base64 data URI blobs so they don't bloat FTS5 indexes.
-pub fn strip_base64_noise(text: &str) -> String {
+pub fn strip_base64_noise_cow(text: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut written = 0usize;
     let mut cursor = 0usize;
@@ -92,10 +101,14 @@ pub fn strip_base64_noise(text: &str) -> String {
     match out {
         Some(mut buf) => {
             buf.push_str(&text[written..]);
-            buf
+            Cow::Owned(buf)
         }
-        None => text.to_string(),
+        None => Cow::Borrowed(text),
     }
+}
+
+pub fn strip_base64_noise(text: &str) -> String {
+    strip_base64_noise_cow(text).into_owned()
 }
 
 #[cfg(test)]
@@ -163,6 +176,10 @@ mod tests {
     #[test]
     fn strip_base64_handles_large_clean_text_and_utf8_after_blob() {
         let large_clean = "로그텍스트_".repeat(1000);
+        assert!(matches!(
+            strip_base64_noise_cow(&large_clean),
+            Cow::Borrowed(_)
+        ));
         assert_eq!(strip_base64_noise(&large_clean), large_clean);
 
         let payload = "Z".repeat(512);

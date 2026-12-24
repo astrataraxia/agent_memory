@@ -1,11 +1,12 @@
 use super::{
-    derive_session_title, format_tool_call, is_self_memory_result, is_self_memory_tool,
-    maybe_redact, DiscoveredFile, ParseOutcome, AGENT_ANTIGRAVITY, FALLBACK_TIMESTAMP,
+    clean_cow_text, clean_event_text, derive_session_title, format_tool_call,
+    is_self_memory_result, is_self_memory_tool, maybe_redact_cow, strip_base64_cow, DiscoveredFile,
+    ParseOutcome, AGENT_ANTIGRAVITY, FALLBACK_TIMESTAMP,
 };
 use crate::config::Config;
 use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
-use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
-use crate::text::{extract_project_dir_cross_os, normalize_newlines};
+use crate::ingest::truncate::truncate_head_tail_cow;
+use crate::text::{extract_project_dir_cross_os, normalize_newlines_cow};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -156,7 +157,7 @@ impl AntigravityAdapter {
                 if let Some(raw_content) = record.content.as_deref() {
                     let extracted = extract_user_request(raw_content);
                     if !extracted.trim().is_empty() {
-                        let cleaned = maybe_redact(&extracted, cfg.redact_secrets);
+                        let cleaned = maybe_redact_cow(extracted, cfg.redact_secrets).into_owned();
                         inferred_title = Some(derive_session_title(&cleaned));
                         let content_size = cleaned.len() as i64;
                         let metadata_json = build_metadata_json(&record);
@@ -198,8 +199,8 @@ impl AntigravityAdapter {
                 if let Some(raw_thinking) = record.thinking.as_deref() {
                     let norm_thinking = normalize_newlines_cow(raw_thinking);
                     if !norm_thinking.trim().is_empty() {
-                        let no_b64 = strip_base64_noise(&norm_thinking);
-                        let cleaned = maybe_redact(&no_b64, cfg.redact_secrets);
+                        let cleaned =
+                            clean_cow_text(norm_thinking, true, cfg.redact_secrets).into_owned();
                         let content_size = cleaned.len() as i64;
                         let thinking_metadata = if !has_msg && !has_kept_tool_call {
                             step_metadata.take()
@@ -230,7 +231,7 @@ impl AntigravityAdapter {
                 }
 
                 if let Some(norm_content) = norm_content {
-                    let cleaned = maybe_redact(&norm_content, cfg.redact_secrets);
+                    let cleaned = maybe_redact_cow(norm_content, cfg.redact_secrets).into_owned();
                     let content_size = cleaned.len() as i64;
 
                     outcome.events.push(EventInput {
@@ -263,8 +264,8 @@ impl AntigravityAdapter {
                             inferred_project = infer_project_path_from_args(&call.args);
                         }
                         let formatted_call = format_tool_call(&call.name, &call.args);
-                        let raw_call = normalize_newlines_cow(&formatted_call);
-                        let cleaned = maybe_redact(&raw_call, cfg.redact_secrets);
+                        let cleaned = clean_event_text(&formatted_call, false, cfg.redact_secrets)
+                            .into_owned();
                         let content_size = cleaned.len() as i64;
                         let idx_i64 = i64::try_from(idx).unwrap_or(i64::MAX);
 
@@ -304,15 +305,15 @@ impl AntigravityAdapter {
                     if let Some(sub_meta) = subagent_meta {
                         inferred_kind = Some(SessionKind::Subagent);
                         inferred_parent = Some(sub_meta.parent_session_id);
-                        let no_b64 = strip_base64_noise(&sub_meta.brief);
-                        let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
+                        let redacted =
+                            clean_cow_text(Cow::Owned(sub_meta.brief), true, cfg.redact_secrets);
                         let sub_title = derive_session_title(&redacted);
                         if !sub_title.is_empty() {
                             inferred_title = Some(format!("{SUBAGENT_TITLE_PREFIX}{sub_title}"));
                         }
                         let original_size = redacted.len() as i64;
                         let (final_content, was_truncated) =
-                            truncate_head_tail(&redacted, cfg.max_tool_result_bytes);
+                            truncate_head_tail_cow(redacted, cfg.max_tool_result_bytes);
 
                         outcome.events.push(EventInput {
                             session_id: file.session_id.clone(),
@@ -336,11 +337,11 @@ impl AntigravityAdapter {
                     } else {
                         let stripped = strip_tool_timestamps_normalized(&norm_raw);
                         if !is_self_memory_result(stripped) && !stripped.trim().is_empty() {
-                            let no_b64 = strip_base64_noise(stripped);
-                            let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
+                            let redacted =
+                                clean_cow_text(Cow::Borrowed(stripped), true, cfg.redact_secrets);
                             let original_size = redacted.len() as i64;
                             let (final_content, was_truncated) =
-                                truncate_head_tail(&redacted, cfg.max_tool_result_bytes);
+                                truncate_head_tail_cow(redacted, cfg.max_tool_result_bytes);
 
                             let role = match record.source.as_deref() {
                                 Some(SOURCE_USER_EXPLICIT) | Some(SOURCE_USER_IMPLICIT) => {
@@ -432,14 +433,6 @@ struct RawToolCall {
     args: Value,
 }
 
-fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
-    if !text.contains('\r') && !text.contains('\0') {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(normalize_newlines(text))
-    }
-}
-
 fn is_subagent_system_step(step_index: i64, step_type: &str, source: Option<&str>) -> bool {
     step_index == 0 && (step_type == STEP_SYSTEM_MESSAGE || source == Some(SOURCE_SYSTEM))
 }
@@ -529,8 +522,8 @@ fn extract_raw_content_from_line(line: &str, redact: bool) -> Option<String> {
     } else {
         Cow::Borrowed(strip_tool_timestamps_normalized(&norm))
     };
-    let no_b64 = strip_base64_noise(&cleaned);
-    Some(maybe_redact(&no_b64, redact))
+    let no_b64 = strip_base64_cow(cleaned);
+    Some(maybe_redact_cow(no_b64, redact).into_owned())
 }
 
 fn extract_user_request(raw: &str) -> Cow<'_, str> {

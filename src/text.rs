@@ -1,6 +1,8 @@
-pub fn normalize_newlines(text: &str) -> String {
+use std::borrow::Cow;
+
+pub fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') && !text.contains('\0') {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
 
     let mut out = String::with_capacity(text.len());
@@ -17,7 +19,11 @@ pub fn normalize_newlines(text: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+pub fn normalize_newlines(text: &str) -> String {
+    normalize_newlines_cow(text).into_owned()
 }
 
 /// Prevents titles and snippets from breaking terminal rendering on any OS.
@@ -171,6 +177,11 @@ mod tests {
             normalize_newlines(raw),
             "첫줄\n둘째줄\n셋째줄 a < b && c > d C:\\path\\file"
         );
+        assert!(matches!(
+            normalize_newlines_cow("clean\ntext"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(normalize_newlines_cow("a\r\nb"), Cow::Owned(_)));
     }
 
     #[test]

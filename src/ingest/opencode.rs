@@ -1,13 +1,14 @@
 use super::{
-    derive_session_title, format_tool_call, is_self_memory_result, is_self_memory_tool,
-    maybe_redact, StoreSyncOutcome, SyncDeadline, AGENT_OPENCODE,
+    clean_event_text, derive_session_title, format_tool_call, is_self_memory_result,
+    is_self_memory_tool, maybe_redact_cow, strip_base64_cow, StoreSyncOutcome, SyncDeadline,
+    AGENT_OPENCODE,
 };
 use crate::config::Config;
 use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
-use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
+use crate::ingest::truncate::truncate_head_tail_cow;
 use crate::storage::writer::CursorRecord;
 use crate::storage::Storage;
-use crate::text::{normalize_cross_os_path, normalize_newlines};
+use crate::text::{normalize_cross_os_path, normalize_newlines_cow};
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -379,14 +380,6 @@ fn cursor_key(db_path: &str, session_id: &str) -> String {
     format!("opencode://{}#session={}", db_path, session_id)
 }
 
-fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
-    if !text.contains('\r') && !text.contains('\0') {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(normalize_newlines(text))
-    }
-}
-
 fn has_non_empty_normalized_text(text: &str) -> bool {
     text.chars().any(|c| c != '\0' && !c.is_whitespace())
 }
@@ -513,7 +506,7 @@ fn parse_session(
                         continue;
                     }
                     if !norm.trim().is_empty() {
-                        let cleaned = maybe_redact(&norm, cfg.redact_secrets);
+                        let cleaned = maybe_redact_cow(norm, cfg.redact_secrets).into_owned();
                         if msg_role == Role::User && title_fallback.is_none() {
                             title_fallback = Some(derive_session_title(&cleaned));
                         }
@@ -597,8 +590,8 @@ fn parse_session(
                 if norm.trim().is_empty() {
                     continue;
                 }
-                let no_b64 = strip_base64_noise(&norm);
-                let cleaned = maybe_redact(&no_b64, cfg.redact_secrets);
+                let cleaned =
+                    maybe_redact_cow(strip_base64_cow(norm), cfg.redact_secrets).into_owned();
                 let seq = seq_base.saturating_add(part.ordinal.saturating_mul(2));
                 let thinking_metadata = if !has_kept_non_reasoning {
                     message_metadata.take()
@@ -639,7 +632,7 @@ fn parse_session(
                 if norm.trim().is_empty() {
                     continue;
                 }
-                let cleaned = maybe_redact(&norm, cfg.redact_secrets);
+                let cleaned = maybe_redact_cow(norm, cfg.redact_secrets).into_owned();
                 let seq = seq_base.saturating_add(part.ordinal.saturating_mul(2));
                 events.push(EventInput {
                     session_id: session.id.clone(),
@@ -678,8 +671,8 @@ fn parse_session(
                 continue;
             }
             let formatted_call = format_tool_call(name, input);
-            let raw_call = normalize_newlines_cow(&formatted_call);
-            let cleaned_call = maybe_redact(&raw_call, cfg.redact_secrets);
+            let cleaned_call =
+                clean_event_text(&formatted_call, false, cfg.redact_secrets).into_owned();
             let seq = seq_base.saturating_add(part.ordinal.saturating_mul(2));
 
             events.push(EventInput {
@@ -708,15 +701,14 @@ fn parse_session(
             });
 
             if let Some(raw_result) = extract_tool_result(state) {
-                let norm = normalize_newlines_cow(&raw_result);
-                let no_b64 = strip_base64_noise(&norm);
+                let no_b64 = strip_base64_cow(normalize_newlines_cow(&raw_result));
                 if no_b64.trim().is_empty() || is_self_memory_result(&no_b64) {
                     continue;
                 }
-                let redacted = maybe_redact(&no_b64, cfg.redact_secrets);
+                let redacted = maybe_redact_cow(no_b64, cfg.redact_secrets);
                 let original_size = redacted.len() as i64;
                 let (final_content, was_truncated) =
-                    truncate_head_tail(&redacted, cfg.max_tool_result_bytes);
+                    truncate_head_tail_cow(redacted, cfg.max_tool_result_bytes);
                 events.push(EventInput {
                     session_id: session.id.clone(),
                     external_id: format!(
@@ -748,7 +740,7 @@ fn parse_session(
             if let Some(raw) = extract_text_content(&data) {
                 let norm = normalize_newlines_cow(&raw);
                 if !norm.trim().is_empty() {
-                    let cleaned = maybe_redact(&norm, cfg.redact_secrets);
+                    let cleaned = maybe_redact_cow(norm, cfg.redact_secrets).into_owned();
                     events.push(EventInput {
                         session_id: session.id.clone(),
                         external_id: format!("{AGENT_OPENCODE}:{}:{}:msg", session.id, msg.id),
@@ -779,7 +771,7 @@ fn parse_session(
         .title
         .as_deref()
         .filter(|t| !t.trim().is_empty())
-        .map(|t| maybe_redact(t, cfg.redact_secrets))
+        .map(|t| maybe_redact_cow(Cow::Borrowed(t), cfg.redact_secrets).into_owned())
         .or(title_fallback);
     let project_path = session
         .directory
@@ -1028,12 +1020,11 @@ pub fn read_raw_content_at_source(source_file: &str, redact: bool) -> Option<Str
             }
         }
     };
-    let norm = normalize_newlines_cow(&raw);
-    let no_b64 = strip_base64_noise(&norm);
+    let no_b64 = clean_event_text(&raw, true, false);
     if no_b64.trim().is_empty() {
         return None;
     }
-    Some(maybe_redact(&no_b64, redact))
+    Some(maybe_redact_cow(no_b64, redact).into_owned())
 }
 
 fn normalize_unix_ms(raw: i64) -> i64 {
