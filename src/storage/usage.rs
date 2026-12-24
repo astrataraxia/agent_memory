@@ -155,7 +155,7 @@ impl Storage {
         let linked_search_id = if target_event_ids.is_empty() {
             None
         } else {
-            self.find_recent_matching_search(target_event_ids)?
+            self.find_recent_matching_search(caller_agent, target_event_ids)?
         };
 
         let target_json = serde_json::to_string(target_event_ids)?;
@@ -204,11 +204,16 @@ impl Storage {
         Ok(self.conn().last_insert_rowid())
     }
 
-    fn find_recent_matching_search(&self, target_ids: &[i64]) -> Result<Option<i64>> {
+    fn find_recent_matching_search(
+        &self,
+        caller_agent: &str,
+        target_ids: &[i64],
+    ) -> Result<Option<i64>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, candidates_json
              FROM usage_log
              WHERE tool_name IN (?1, ?2)
+               AND caller_agent = ?3
                AND ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')
                AND candidates_json IS NOT NULL
                AND candidates_json != '[]'
@@ -222,7 +227,7 @@ impl Storage {
             None
         };
 
-        let mut rows = stmt.query(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH])?;
+        let mut rows = stmt.query(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, caller_agent])?;
         while let Some(row) = rows.next()? {
             let search_id: i64 = row.get(0)?;
             let raw_json: String = row.get(1)?;
@@ -797,5 +802,54 @@ mod tests {
         assert_eq!(summary_huge.search_calls, 3);
         assert_eq!(summary_huge.followed_up_searches, 3);
         let _ = s2;
+    }
+
+    #[test]
+    fn followup_links_only_same_caller_agent() {
+        let storage = seed_storage();
+        let res = storage
+            .search_with_meta(&SearchQuery {
+                query: "SQLite".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        let first_id = res.hits[0].event_id;
+
+        let search_id = storage
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "SQLite", &res, 10)
+            .unwrap();
+
+        let cross_followup_id = storage
+            .record_followup_usage("cli", TOOL_GET_EVENT_DETAIL, &[first_id], 1, 2)
+            .unwrap();
+        let cross_link: Option<i64> = storage
+            .conn()
+            .query_row(
+                "SELECT linked_search_id FROM usage_log WHERE id = ?1",
+                [cross_followup_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(cross_link.is_none());
+
+        let summary_before = storage.usage_summary("7d").unwrap();
+        assert_eq!(summary_before.followed_up_searches, 0);
+
+        let same_followup_id = storage
+            .record_followup_usage("mcp", TOOL_GET_EVENT_DETAIL, &[first_id], 1, 3)
+            .unwrap();
+        let same_link: Option<i64> = storage
+            .conn()
+            .query_row(
+                "SELECT linked_search_id FROM usage_log WHERE id = ?1",
+                [same_followup_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(same_link, Some(search_id));
+
+        let summary_after = storage.usage_summary("7d").unwrap();
+        assert_eq!(summary_after.followed_up_searches, 1);
     }
 }
