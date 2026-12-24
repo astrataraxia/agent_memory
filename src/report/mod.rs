@@ -7,7 +7,13 @@ use crate::storage::usage::parse_since_seconds;
 use crate::storage::Storage;
 use anyhow::Result;
 use serde::Serialize;
+use std::borrow::Cow;
 
+pub const DEFAULT_REPORT_SINCE: &str = "30d";
+pub const DEFAULT_REPORT_SESSION_LIMIT: usize = 50;
+pub const DEFAULT_REPORT_QUERY_LIMIT: usize = 50;
+
+const DAILY_ACTIVITY_DAYS: i64 = 30;
 const TEMPLATE_HTML: &str = include_str!("template.html");
 const REPORT_DATA_PLACEHOLDER: &str = "__AGENT_MEMORY_REPORT_JSON__";
 
@@ -22,9 +28,9 @@ pub struct ReportOptions {
 impl Default for ReportOptions {
     fn default() -> Self {
         Self {
-            since: "30d".to_string(),
-            session_limit: 50,
-            query_limit: 50,
+            since: DEFAULT_REPORT_SINCE.to_string(),
+            session_limit: DEFAULT_REPORT_SESSION_LIMIT,
+            query_limit: DEFAULT_REPORT_QUERY_LIMIT,
             include_subagents: false,
         }
     }
@@ -46,15 +52,15 @@ pub struct ReportData {
 }
 
 pub fn build_report(storage: &Storage, opts: &ReportOptions) -> Result<ReportData> {
+    let since_secs = parse_since_seconds(&opts.since)?;
     let generated_at = storage.utc_now_rfc3339()?;
     let stats = storage.stats()?;
-    let usage = storage.usage_summary(&opts.since)?;
+    let usage = storage.usage_summary_with_since_secs(&opts.since, since_secs)?;
 
     let event_breakdown = storage.report_event_breakdown()?;
-    let daily_activity = storage.report_daily_activity(30)?;
+    let daily_activity = storage.report_daily_activity(DAILY_ACTIVITY_DAYS)?;
     let projects = storage.report_projects()?;
 
-    let since_secs = parse_since_seconds(&opts.since)?;
     let top_queries = storage.report_top_queries(since_secs, opts.query_limit)?;
     let zero_result_queries = storage.report_zero_result_queries(since_secs, opts.query_limit)?;
     let recent_usage = storage.report_recent_usage(since_secs, opts.query_limit)?;
@@ -75,14 +81,51 @@ pub fn build_report(storage: &Storage, opts: &ReportOptions) -> Result<ReportDat
     })
 }
 
+/// Escapes inline JSON for `<script type="application/json">` using only RFC 8259-valid
+/// escape sequences (`\/` and `\uXXXX`) so `JSON.parse` always succeeds and HTML script
+/// parsing cannot break out via `</script>`, `<!--`, `-->`, or JS line separators.
+fn escape_json_for_script_tag(json: &str) -> Cow<'_, str> {
+    const LINE_SEP: &[u8] = "\u{2028}".as_bytes();
+    const PARA_SEP: &[u8] = "\u{2029}".as_bytes();
+
+    let bytes = json.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let replacement = match bytes[i] {
+            b'<' if bytes[i..].starts_with(b"</") => Some(("<\\/", 2)),
+            b'<' if bytes[i..].starts_with(b"<!--") => Some(("\\u003c!--", 4)),
+            b'-' if bytes[i..].starts_with(b"-->") => Some(("--\\u003e", 3)),
+            0xE2 if bytes[i..].starts_with(LINE_SEP) => Some(("\\u2028", LINE_SEP.len())),
+            0xE2 if bytes[i..].starts_with(PARA_SEP) => Some(("\\u2029", PARA_SEP.len())),
+            _ => None,
+        };
+
+        if let Some((esc, len)) = replacement {
+            let buf = out.get_or_insert_with(|| String::with_capacity(json.len() + 16));
+            buf.push_str(&json[last..i]);
+            buf.push_str(esc);
+            i += len;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&json[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(json),
+    }
+}
+
 pub fn render_html(data: &ReportData) -> Result<String> {
     let json = serde_json::to_string(data)?;
-    // Prevent premature closing of <script> tags and HTML comment hazards inside inline JSON.
-    let safe_json = json
-        .replace("</", "<\\/")
-        .replace("<!--", "<\\!--")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
+    let safe_json = escape_json_for_script_tag(&json);
     Ok(TEMPLATE_HTML.replace(REPORT_DATA_PLACEHOLDER, &safe_json))
 }
 
@@ -96,13 +139,14 @@ mod tests {
     #[test]
     fn build_and_render_report_escapes_script_tags_and_aggregates_metrics() {
         let mut storage = Storage::open_in_memory().unwrap();
+        let hazardous_title = "Report <!-- comment --> </script><script>alert(1)</script>\u{2028}\u{2029} test";
         let session = SessionRecord {
             session_id: "sess-rpt-1".into(),
             source_agent: "antigravity".into(),
             session_kind: Some(SessionKind::User),
             parent_session_id: None,
             project_path: Some("/repo/agent_memory".into()),
-            title: Some("Report </script> test".into()),
+            title: Some(hazardous_title.into()),
             started_at: "2026-12-16T10:00:00Z".into(),
             updated_at: "2026-12-16T10:05:00Z".into(),
         };
@@ -146,5 +190,24 @@ mod tests {
         assert!(html.contains("agent-memory"));
         assert!(!html.contains("</script><script>alert(1)</script>"));
         assert!(html.contains("<\\/script>"));
+
+        let open_tag = r#"<script id="report-data" type="application/json">"#;
+        let start = html.find(open_tag).unwrap() + open_tag.len();
+        let end = start + html[start..].find("</script>").unwrap();
+        let embedded = &html[start..end];
+        assert!(!embedded.contains("<!--"));
+        assert!(!embedded.contains("-->"));
+        assert!(!embedded.contains("</"));
+        assert!(!embedded.contains('\u{2028}'));
+        assert!(!embedded.contains('\u{2029}'));
+
+        let parsed: serde_json::Value = serde_json::from_str(embedded).unwrap();
+        assert_eq!(parsed["sessions"][0]["title"].as_str(), Some(hazardous_title));
+
+        let bad_opts = ReportOptions {
+            since: "0d".into(),
+            ..Default::default()
+        };
+        assert!(build_report(&storage, &bad_opts).is_err());
     }
 }

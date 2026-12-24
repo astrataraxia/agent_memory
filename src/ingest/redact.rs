@@ -1,108 +1,107 @@
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
+
+const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
+const REDACTED_GITHUB_TOKEN: &str = "[REDACTED_GITHUB_TOKEN]";
+
+const RULE_SPECS: &[(&str, &str)] = &[
+    (
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        REDACTED_PRIVATE_KEY,
+    ),
+    (
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=]{16,})+",
+        REDACTED_PRIVATE_KEY,
+    ),
+    (
+        r#"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://[^:\s/@]+:)([^@\s'"`]+)(@)"#,
+        "${1}[REDACTED]${3}",
+    ),
+    (
+        r"\b(?:sk-(?:proj-|ant-api\d*-|svcacct-|or-v1-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,})\b",
+        "[REDACTED_API_KEY]",
+    ),
+    (
+        r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
+        REDACTED_GITHUB_TOKEN,
+    ),
+    (
+        r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+        REDACTED_GITHUB_TOKEN,
+    ),
+    (
+        r"\bglpat-[A-Za-z0-9_-]{20,}\b",
+        "[REDACTED_GITLAB_TOKEN]",
+    ),
+    (
+        r"\bnpm_[A-Za-z0-9]{20,}\b",
+        "[REDACTED_NPM_TOKEN]",
+    ),
+    (
+        r"\bpypi-[A-Za-z0-9_-]{20,}\b",
+        "[REDACTED_PYPI_TOKEN]",
+    ),
+    (
+        r"\bhf_[A-Za-z0-9]{20,}\b",
+        "[REDACTED_HF_TOKEN]",
+    ),
+    (
+        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        "[REDACTED_AWS_KEY]",
+    ),
+    (
+        r"\bAIza[0-9A-Za-z_-]{35}\b",
+        "[REDACTED_GOOGLE_API_KEY]",
+    ),
+    (
+        r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
+        "[REDACTED_SLACK_TOKEN]",
+    ),
+    (
+        r"(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]{24,}([^A-Za-z0-9._~+/=-]|$)",
+        "$1$2[REDACTED_TOKEN]$3",
+    ),
+    (
+        r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+        "[REDACTED_JWT]",
+    ),
+    (
+        r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(["']?\s*[:=]\s*["']?)([^\[\$\(\s"',;}{][^\s"',;}{()]{7,})(["']?(?:[\s,;})\r\n]|$))"#,
+        "$1$2[REDACTED]$4",
+    ),
+];
 
 struct RedactRule {
     regex: Regex,
     replacement: &'static str,
 }
 
-fn rules() -> &'static [RedactRule] {
-    static RULES: OnceLock<Vec<RedactRule>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        vec![
-            RedactRule {
-                regex: Regex::new(
-                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-                )
-                .unwrap(),
-                replacement: "[REDACTED_PRIVATE_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(
-                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=]{16,})+",
-                )
-                .unwrap(),
-                replacement: "[REDACTED_PRIVATE_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(
-                    r#"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://[^:\s/@]+:)([^@\s'"`]+)(@)"#,
-                )
-                .unwrap(),
-                replacement: "${1}[REDACTED]${3}",
-            },
-            RedactRule {
-                regex: Regex::new(
-                    r"\b(?:sk-(?:proj-|ant-api\d*-|svcacct-|or-v1-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,})\b",
-                )
-                .unwrap(),
-                replacement: "[REDACTED_API_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap(),
-                replacement: "[REDACTED_GITHUB_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap(),
-                replacement: "[REDACTED_GITHUB_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bglpat-[A-Za-z0-9_-]{20,}\b").unwrap(),
-                replacement: "[REDACTED_GITLAB_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bnpm_[A-Za-z0-9]{20,}\b").unwrap(),
-                replacement: "[REDACTED_NPM_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bpypi-[A-Za-z0-9_-]{20,}\b").unwrap(),
-                replacement: "[REDACTED_PYPI_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bhf_[A-Za-z0-9]{20,}\b").unwrap(),
-                replacement: "[REDACTED_HF_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(),
-                replacement: "[REDACTED_AWS_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap(),
-                replacement: "[REDACTED_GOOGLE_API_KEY]",
-            },
-            RedactRule {
-                regex: Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b").unwrap(),
-                replacement: "[REDACTED_SLACK_TOKEN]",
-            },
-            RedactRule {
-                regex: Regex::new(
-                    r"(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]{24,}([^A-Za-z0-9._~+/=-]|$)",
-                )
-                .unwrap(),
-                replacement: "$1$2[REDACTED_TOKEN]$3",
-            },
-            RedactRule {
-                regex: Regex::new(
-                    r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
-                )
-                .unwrap(),
-                replacement: "[REDACTED_JWT]",
-            },
-            RedactRule {
-                regex: Regex::new(
-                    r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|encryption[_-]?key|private[_-]?key|password|passwd|secret))\b(["']?\s*[:=]\s*["']?)([^\[\$\(\s"',;}{][^\s"',;}{()]{7,})(["']?(?:[\s,;})\r\n]|$))"#,
-                )
-                .unwrap(),
-                replacement: "$1$2[REDACTED]$4",
-            },
-        ]
-    })
+struct Redactor {
+    prefilter: RegexSet,
+    rules: Vec<RedactRule>,
 }
 
+static REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
+    let prefilter = RegexSet::new(RULE_SPECS.iter().map(|(pat, _)| *pat))
+        .expect("static redaction RegexSet patterns must compile");
+    let rules = RULE_SPECS
+        .iter()
+        .map(|(pat, replacement)| RedactRule {
+            regex: Regex::new(pat).expect("static redaction pattern must compile"),
+            replacement,
+        })
+        .collect();
+    Redactor { prefilter, rules }
+});
+
 pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() || !REDACTOR.prefilter.is_match(input) {
+        return input.to_string();
+    }
+    // Run the full ordered rule chain once any rule matches so cascading rewrites stay identical.
     let mut current: Cow<'_, str> = Cow::Borrowed(input);
-    for rule in rules() {
+    for rule in &REDACTOR.rules {
         if let Cow::Owned(replaced) = rule.regex.replace_all(&current, rule.replacement) {
             current = Cow::Owned(replaced);
         }
@@ -242,5 +241,14 @@ mod tests {
         );
         let out = redact_secrets(input);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn handles_empty_input_and_cascading_rules_identically() {
+        assert_eq!(redact_secrets(""), "");
+        assert_eq!(
+            redact_secrets("password=redis://user:pass(word)@host"),
+            "password=[REDACTED]"
+        );
     }
 }

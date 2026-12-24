@@ -13,11 +13,16 @@ use crate::service::{merge_session_filters, ContextRequest, DetailRequest, Memor
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const SYNC_COOLDOWN: Duration = Duration::from_secs(5);
+const ENV_CALLER_AGENT: &str = "AGENT_MEMORY_CALLER";
+// Persisted into usage_log.caller_agent when AGENT_MEMORY_CALLER is unset.
+const DEFAULT_CALLER_AGENT: &str = "mcp";
+const MAX_BATCH_DETAIL_IDS: usize = 20;
+const DEFAULT_BATCH_DETAIL_BUDGET: usize = 16_000;
 
 pub struct SyncCoordinator {
     in_progress: Mutex<bool>,
@@ -62,19 +67,27 @@ impl SyncCoordinator {
         let Ok(mut guard) = self.in_progress.lock() else {
             return false;
         };
-        let deadline = Instant::now() + budget;
+        let deadline = Instant::now().checked_add(budget);
         while *guard {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return true;
-            };
-            let (next_guard, timeout) = match self.done_cvar.wait_timeout(guard, remaining) {
-                Ok(pair) => pair,
-                Err(_) => return false,
+            let next_guard = match deadline {
+                Some(deadline) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return true;
+                    };
+                    let Ok((g, timeout)) = self.done_cvar.wait_timeout(guard, remaining) else {
+                        return false;
+                    };
+                    if timeout.timed_out() && *g {
+                        return true;
+                    }
+                    g
+                }
+                None => match self.done_cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return false,
+                },
             };
             guard = next_guard;
-            if timeout.timed_out() && *guard {
-                return true;
-            }
         }
         false
     }
@@ -83,7 +96,7 @@ impl SyncCoordinator {
 pub fn tool_definitions() -> Value {
     json!([
         {
-            "name": "search_memory",
+            "name": TOOL_SEARCH_MEMORY,
             "description": "Step 1: Search past local agent conversations and raw event logs using SQLite FTS5 (native Korean trigram + short-token fallback). Supports quoted phrases, explicit uppercase OR branches, -term negation, and automatic OR fallback when multi-term AND returns 0 hits. Returns a compact index with event IDs and ~Nt token estimates; follow up with get_session_context or get_event_detail.",
             "inputSchema": {
                 "type": "object",
@@ -171,7 +184,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "get_session_context",
+            "name": TOOL_GET_SESSION_CONTEXT,
             "description": "Step 2: Retrieve the surrounding conversation flow (before and after events) around a specific event_id found via search_memory.",
             "inputSchema": {
                 "type": "object",
@@ -212,7 +225,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "get_event_detail",
+            "name": TOOL_GET_EVENT_DETAIL,
             "description": "Step 3: Read full content for one event_id (with pagination) or a batch of event_ids (with fair per-record budgeting). Set full=true to read untruncated tool_result text from the original local transcript file.",
             "inputSchema": {
                 "type": "object",
@@ -225,7 +238,7 @@ pub fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "integer" },
                         "minItems": 1,
-                        "maxItems": 20,
+                        "maxItems": MAX_BATCH_DETAIL_IDS,
                         "description": "Batch of event_ids to inspect in one call with fair per-record character budgeting."
                     },
                     "offset": {
@@ -256,7 +269,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "list_recent_sessions",
+            "name": TOOL_LIST_RECENT_SESSIONS,
             "description": "List recent conversation sessions ordered by latest activity, useful for resuming prior work or browsing history.",
             "inputSchema": {
                 "type": "object",
@@ -309,7 +322,7 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "query_sql",
+            "name": TOOL_QUERY_SQL,
             "description": "Run a single read-only SQLite query (SELECT/WITH/EXPLAIN SELECT) over the raw event log database for aggregations, multi-filter exploration, timeline analysis, or FTS5 joins. Tables: sessions(session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at), events(id, session_id, external_id, seq, timestamp, role, event_type, tool_name, content, content_size, truncated, source_file, source_line, source_byte_offset, metadata_json), events_fts(content) [FTS5 trigram, rowid=events.id], usage_log(id, ts, caller_agent, tool_name, query, result_count, latency_ms, relaxed_or). Enforces SQLITE_OPEN_READ_ONLY, PRAGMA query_only=ON, row cap, and timeout.",
             "inputSchema": {
                 "type": "object",
@@ -443,19 +456,16 @@ fn handle_search(
     sync_status: &SyncStatus,
     render_compact: bool,
 ) -> Result<ToolOutput> {
-    let query_str = args
-        .get("query")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing required string argument 'query'"))?;
-    let sort = match opt_str(args, "sort") {
+    let query_str = req_str(args, "query")?;
+    let sort = match opt_str_ref(args, "sort") {
         None => SortOrder::Relevance,
         Some(s) => s.parse::<SortOrder>()?,
     };
-    let role = opt_str(args, "role")
-        .map(|s| s.parse::<Role>())
+    let role = opt_str_ref(args, "role")
+        .map(str::parse::<Role>)
         .transpose()?;
-    let event_type = opt_str(args, "event_type")
-        .map(|s| s.parse::<EventType>())
+    let event_type = opt_str_ref(args, "event_type")
+        .map(str::parse::<EventType>)
         .transpose()?;
     let session_ids = merge_session_filters(
         opt_str(args, "session_id"),
@@ -474,12 +484,12 @@ fn handle_search(
         include_subagents: opt_bool(args, "include_subagents", true)?,
         max_per_session: match args.get("max_per_session").and_then(Value::as_u64) {
             Some(0) => None,
-            Some(n) => Some(n as usize),
+            Some(n) => Some(u64_to_usize_saturating(n)),
             None => Some(2),
         },
         sort,
-        offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-        limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
+        offset: opt_usize(args, "offset", 0),
+        limit: opt_usize(args, "limit", 10),
     };
 
     let res = service.search(TOOL_SEARCH_MEMORY, &q)?;
@@ -504,18 +514,12 @@ fn handle_session_context(
     args: &Value,
     render_compact: bool,
 ) -> Result<ToolOutput> {
-    let event_id = args
-        .get("event_id")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| anyhow!("missing required integer argument 'event_id'"))?;
+    let event_id = req_i64(args, "event_id")?;
     let req = ContextRequest {
         event_id,
-        before: args.get("before").and_then(Value::as_u64).unwrap_or(3) as usize,
-        after: args.get("after").and_then(Value::as_u64).unwrap_or(3) as usize,
-        max_chars: args
-            .get("max_chars")
-            .and_then(Value::as_u64)
-            .unwrap_or(8000) as usize,
+        before: opt_usize(args, "before", 3),
+        after: opt_usize(args, "after", 3),
+        max_chars: opt_usize(args, "max_chars", 8000),
     };
 
     let ctx = service.session_context(TOOL_GET_SESSION_CONTEXT, req)?;
@@ -537,8 +541,8 @@ fn handle_event_detail(
     if ids.len() == 1 {
         let req = DetailRequest {
             event_id: ids[0],
-            offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-            limit: args.get("limit").and_then(Value::as_u64).unwrap_or(8000) as usize,
+            offset: opt_usize(args, "offset", 0),
+            limit: opt_usize(args, "limit", 8000),
             full,
         };
         let detail = service.event_detail(TOOL_GET_EVENT_DETAIL, req)?;
@@ -549,11 +553,7 @@ fn handle_event_detail(
         };
     }
 
-    let total_budget = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(16_000)
-        .clamp(1000, 64_000) as usize;
+    let total_budget = opt_usize(args, "limit", DEFAULT_BATCH_DETAIL_BUDGET);
     let items = service.event_details_batch(TOOL_GET_EVENT_DETAIL, &ids, total_budget, full)?;
     if render_compact {
         Ok(ToolOutput::Compact(format_details_batch_compact(&items)))
@@ -588,8 +588,8 @@ fn handle_list_sessions(
         date_from: opt_str(args, "date_from").or_else(|| opt_str(args, "from_date")),
         date_to: opt_str(args, "date_to").or_else(|| opt_str(args, "to_date")),
         include_subagents: opt_bool(args, "include_subagents", false)?,
-        offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-        limit: args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize,
+        offset: opt_usize(args, "offset", 0),
+        limit: opt_usize(args, "limit", 10),
     };
 
     let sessions = service.list_sessions(TOOL_LIST_RECENT_SESSIONS, &q)?;
@@ -613,17 +613,12 @@ fn handle_query_sql(
     sync_status: &SyncStatus,
     render_compact: bool,
 ) -> Result<ToolOutput> {
-    let sql = args
-        .get("sql")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing required string argument 'sql'"))?;
+    let sql = req_str(args, "sql")?;
+    let defaults = SqlQueryOptions::default();
     let opts = SqlQueryOptions {
-        max_rows: args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize,
-        timeout_ms: args
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(2_000),
-        ..Default::default()
+        max_rows: opt_usize(args, "max_rows", defaults.max_rows),
+        timeout_ms: opt_u64(args, "timeout_ms", defaults.timeout_ms),
+        ..defaults
     };
     let result = service.query_sql(TOOL_QUERY_SQL, sql, &opts)?;
     if render_compact {
@@ -643,6 +638,33 @@ fn handle_query_sql(
     }
 }
 
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required string argument '{}'", key))
+}
+
+fn req_i64(args: &Value, key: &str) -> Result<i64> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow!("missing required integer argument '{}'", key))
+}
+
+fn opt_u64(args: &Value, key: &str, default: u64) -> u64 {
+    args.get(key).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn opt_usize(args: &Value, key: &str, default: usize) -> usize {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map(u64_to_usize_saturating)
+        .unwrap_or(default)
+}
+
+fn u64_to_usize_saturating(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
 fn opt_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -651,26 +673,35 @@ fn opt_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
     }
 }
 
-fn caller_agent_name() -> String {
-    std::env::var("AGENT_MEMORY_CALLER")
+fn caller_agent_name() -> Cow<'static, str> {
+    std::env::var(ENV_CALLER_AGENT)
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "mcp".to_string())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == raw.len() {
+                Some(Cow::Owned(raw))
+            } else {
+                Some(Cow::Owned(trimmed.to_string()))
+            }
+        })
+        .unwrap_or(Cow::Borrowed(DEFAULT_CALLER_AGENT))
 }
 
 fn collect_event_ids(args: &Value) -> Result<Vec<i64>> {
-    let mut ids = Vec::new();
-    let mut seen = HashSet::new();
+    let arr_len = args
+        .get("event_ids")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut ids = Vec::with_capacity(arr_len.saturating_add(1).min(MAX_BATCH_DETAIL_IDS));
 
     if let Some(id_val) = args.get("event_id") {
         if !id_val.is_null() {
             let id = id_val
                 .as_i64()
                 .ok_or_else(|| anyhow!("invalid integer argument 'event_id'"))?;
-            if seen.insert(id) {
-                ids.push(id);
-            }
+            ids.push(id);
         }
     }
 
@@ -683,9 +714,9 @@ fn collect_event_ids(args: &Value) -> Result<Vec<i64>> {
                 let id = item
                     .as_i64()
                     .ok_or_else(|| anyhow!("event_ids elements must be integers"))?;
-                if seen.insert(id) {
+                if !ids.contains(&id) {
                     ids.push(id);
-                    if ids.len() >= 20 {
+                    if ids.len() >= MAX_BATCH_DETAIL_IDS {
                         break;
                     }
                 }
@@ -702,12 +733,15 @@ fn collect_event_ids(args: &Value) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
-fn opt_str(args: &Value, key: &str) -> Option<String> {
+fn opt_str_ref<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+}
+
+fn opt_str(args: &Value, key: &str) -> Option<String> {
+    opt_str_ref(args, key).map(str::to_string)
 }
 
 fn opt_str_vec(args: &Value, key: &str) -> Result<Vec<String>> {
@@ -727,5 +761,50 @@ fn opt_str_vec(args: &Value, key: &str) -> Result<Vec<String>> {
             Ok(out)
         }
         Some(_) => Err(anyhow!("invalid array argument '{}'", key)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arg_helpers_and_collect_event_ids_handle_edge_cases() {
+        let args = json!({
+            "q": "  hello  ",
+            "empty": "   ",
+            "n": 42,
+            "neg": -5,
+            "bad": "not-a-num"
+        });
+        assert_eq!(req_str(&args, "q").unwrap(), "  hello  ");
+        assert!(req_str(&args, "missing").is_err());
+        assert_eq!(req_i64(&args, "n").unwrap(), 42);
+        assert_eq!(req_i64(&args, "neg").unwrap(), -5);
+        assert!(req_i64(&args, "bad").is_err());
+        assert_eq!(opt_str_ref(&args, "q"), Some("hello"));
+        assert_eq!(opt_str_ref(&args, "empty"), None);
+        assert_eq!(opt_usize(&args, "n", 10), 42);
+        assert_eq!(opt_usize(&args, "neg", 10), 10);
+        assert_eq!(opt_usize(&args, "bad", 10), 10);
+        assert_eq!(opt_u64(&args, "n", 1), 42);
+        assert_eq!(opt_u64(&args, "missing", 7), 7);
+
+        let dedup = collect_event_ids(&json!({
+            "event_id": 5,
+            "event_ids": [5, 1, 2, 1, 3]
+        }))
+        .unwrap();
+        assert_eq!(dedup, vec![5, 1, 2, 3]);
+
+        let many: Vec<i64> = (1..=30).collect();
+        let capped = collect_event_ids(&json!({ "event_ids": many })).unwrap();
+        assert_eq!(capped.len(), MAX_BATCH_DETAIL_IDS);
+    }
+
+    #[test]
+    fn wait_if_running_handles_large_budget_without_overflow() {
+        let coord = SyncCoordinator::new(false);
+        assert!(!coord.wait_if_running(Duration::MAX));
     }
 }

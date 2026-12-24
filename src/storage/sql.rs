@@ -14,8 +14,13 @@ pub const MAX_SQL_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_MAX_CELL_CHARS: usize = 2_000;
 pub const MAX_CELL_CHARS: usize = 32_000;
 const MAX_SQL_VALUE_BYTES: i32 = 4 * 1024 * 1024;
+const CELL_TRUNCATED_SUFFIX: &str = "… [truncated]";
 
 const FORBIDDEN_KEYWORDS: &[&str] = &["ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX"];
+
+fn is_select_or_with(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("SELECT") || tok.eq_ignore_ascii_case("WITH")
+}
 
 /// Validates that `sql` is a single read-only SQLite query (`SELECT`, `WITH`,
 /// `EXPLAIN SELECT/WITH`, or `EXPLAIN QUERY PLAN SELECT/WITH`) within length bounds.
@@ -24,7 +29,7 @@ pub fn validate_readonly_sql(sql: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(anyhow!("SQL query cannot be empty"));
     }
-    if trimmed.chars().count() > MAX_SQL_QUERY_CHARS {
+    if trimmed.len() > MAX_SQL_QUERY_CHARS && trimmed.chars().nth(MAX_SQL_QUERY_CHARS).is_some() {
         return Err(anyhow!(
             "SQL query exceeds maximum length of {} characters",
             MAX_SQL_QUERY_CHARS
@@ -32,45 +37,59 @@ pub fn validate_readonly_sql(sql: &str) -> Result<String> {
     }
 
     let (tokens, statement_sql) = lex_single_statement(trimmed)?;
-    let Some(first) = tokens.first() else {
+    let Some(&first) = tokens.first() else {
         return Err(anyhow!("SQL query cannot be empty"));
     };
 
-    let allowed_start = match first.as_str() {
-        "SELECT" | "WITH" => true,
-        "EXPLAIN" => match tokens.get(1).map(String::as_str) {
-            Some("SELECT" | "WITH") => true,
-            Some("QUERY")
-                if tokens.get(2).map(String::as_str) == Some("PLAN")
-                    && matches!(tokens.get(3).map(String::as_str), Some("SELECT" | "WITH")) =>
+    let allowed_start = if is_select_or_with(first) {
+        true
+    } else if first.eq_ignore_ascii_case("EXPLAIN") {
+        match tokens.get(1).copied() {
+            Some(t) if is_select_or_with(t) => true,
+            Some(t)
+                if t.eq_ignore_ascii_case("QUERY")
+                    && tokens
+                        .get(2)
+                        .is_some_and(|t2| t2.eq_ignore_ascii_case("PLAN"))
+                    && tokens.get(3).is_some_and(|t3| is_select_or_with(t3)) =>
             {
                 true
             }
             _ => false,
-        },
-        _ => false,
+        }
+    } else {
+        false
     };
 
     if !allowed_start {
         return Err(anyhow!(
             "only single read-only SELECT/WITH (or EXPLAIN SELECT/WITH) queries are allowed; got '{}'",
-            first
+            first.to_ascii_uppercase()
         ));
     }
 
-    for tok in &tokens {
-        if FORBIDDEN_KEYWORDS.contains(&tok.as_str()) || tok.starts_with("PRAGMA_") {
-            return Err(anyhow!("forbidden SQL keyword '{}'", tok));
+    for &tok in &tokens {
+        if FORBIDDEN_KEYWORDS
+            .iter()
+            .any(|kw| tok.eq_ignore_ascii_case(kw))
+            || tok
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PRAGMA_"))
+        {
+            return Err(anyhow!(
+                "forbidden SQL keyword '{}'",
+                tok.to_ascii_uppercase()
+            ));
         }
     }
 
-    Ok(statement_sql)
+    Ok(statement_sql.to_string())
 }
 
-fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
+fn lex_single_statement(input: &str) -> Result<(Vec<&str>, &str)> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
-    let mut tokens: Vec<String> = Vec::new();
+    let mut tokens: Vec<&str> = Vec::new();
     let mut saw_semicolon_at: Option<usize> = None;
 
     while i < bytes.len() {
@@ -152,7 +171,7 @@ fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            tokens.push(input[start..i].to_ascii_uppercase());
+            tokens.push(&input[start..i]);
             continue;
         }
 
@@ -160,8 +179,8 @@ fn lex_single_statement(input: &str) -> Result<(Vec<String>, String)> {
     }
 
     let statement_sql = match saw_semicolon_at {
-        Some(pos) => input[..pos].trim().to_string(),
-        None => input.trim().to_string(),
+        Some(pos) => input[..pos].trim(),
+        None => input.trim(),
     };
     Ok((tokens, statement_sql))
 }
@@ -294,7 +313,7 @@ fn execute_readonly_query(
         }
     }
 
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let row_count = rows.len();
     Ok(SqlQueryResult {
         columns,
@@ -325,11 +344,19 @@ fn value_ref_to_json(val: ValueRef<'_>, max_cell_chars: usize) -> Value {
             .unwrap_or(Value::Null),
         ValueRef::Text(bytes) => {
             let s = String::from_utf8_lossy(bytes);
-            if s.chars().nth(max_cell_chars).is_none() {
-                Value::String(s.into_owned())
-            } else {
-                let clipped: String = s.chars().take(max_cell_chars).collect();
-                Value::String(format!("{}… [truncated]", clipped))
+            if s.len() <= max_cell_chars {
+                return Value::String(s.into_owned());
+            }
+            match s.char_indices().nth(max_cell_chars) {
+                None => Value::String(s.into_owned()),
+                Some((byte_idx, _)) => {
+                    let prefix = &s[..byte_idx];
+                    let mut out =
+                        String::with_capacity(prefix.len() + CELL_TRUNCATED_SUFFIX.len());
+                    out.push_str(prefix);
+                    out.push_str(CELL_TRUNCATED_SUFFIX);
+                    Value::String(out)
+                }
             }
         }
         ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
@@ -487,7 +514,14 @@ mod tests {
             )
             .unwrap();
         let cell = clipped.rows[0][0].as_str().unwrap();
-        assert!(cell.ends_with("… [truncated]"));
+        assert!(cell.ends_with(CELL_TRUNCATED_SUFFIX));
+        assert_eq!(
+            cell.strip_suffix(CELL_TRUNCATED_SUFFIX)
+                .unwrap()
+                .chars()
+                .count(),
+            25
+        );
 
         let timed_out = storage.query_sql(
             "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT COUNT(*) FROM cnt",

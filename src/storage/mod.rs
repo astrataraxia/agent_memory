@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: i32 = 5;
+const DEFAULT_EXCLUDE_REASON: &str = "user_deleted";
 
 enum DbBacking {
     InMemory,
@@ -98,7 +99,7 @@ impl Storage {
             tx.execute(
                 "INSERT OR REPLACE INTO excluded_sessions (session_id, reason, excluded_at)
                  VALUES (?1, ?2, ?3)",
-                params![session_id, reason.unwrap_or("user_deleted"), now],
+                params![session_id, reason.unwrap_or(DEFAULT_EXCLUDE_REASON), now],
             )?;
         }
         tx.commit()?;
@@ -135,26 +136,33 @@ impl Storage {
     }
 
     pub fn stats(&self) -> Result<DbStats> {
-        let session_count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        let event_count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-        let excluded_session_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM excluded_sessions", [], |r| r.get(0))?;
-        let cursor_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM ingest_cursors", [], |r| r.get(0))?;
+        let (session_count, event_count, excluded_session_count, cursor_count): (
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = self.conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM sessions),
+                (SELECT COUNT(*) FROM events),
+                (SELECT COUNT(*) FROM excluded_sessions),
+                (SELECT COUNT(*) FROM ingest_cursors)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
 
+        // Count events per session via idx_events_session_seq before grouping by agent
+        // to avoid COUNT(DISTINCT session_id) across every event row.
         let mut stmt = self.conn.prepare(
-            "SELECT s.source_agent,
-                    COUNT(DISTINCT s.session_id) AS sessions,
-                    COUNT(e.id) AS events
-             FROM sessions s
-             LEFT JOIN events e ON e.session_id = s.session_id
-             GROUP BY s.source_agent
+            "SELECT source_agent,
+                    COUNT(*) AS sessions,
+                    COALESCE(SUM(event_cnt), 0) AS events
+             FROM (
+                 SELECT s.source_agent,
+                        (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_cnt
+                 FROM sessions s
+             )
+             GROUP BY source_agent
              ORDER BY events DESC",
         )?;
 
@@ -201,6 +209,7 @@ fn configure_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Intentionally not wrapped in a transaction: all steps up to v5 are idempotent (revisit at v6).
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
@@ -342,8 +351,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
+        if row.get_ref(1)?.as_str()? == column {
             return Ok(());
         }
     }
@@ -464,5 +472,41 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM usage_log", [], |r| r.get(0))
             .unwrap();
         assert_eq!(usage_count, 1);
+    }
+
+    #[test]
+    fn stats_aggregates_agents_including_empty_sessions() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .conn()
+            .execute_batch(
+                "
+                INSERT INTO sessions (session_id, source_agent, started_at, updated_at)
+                VALUES
+                    ('s-ag-1', 'antigravity', '2026-12-01T00:00:00Z', '2026-12-01T00:01:00Z'),
+                    ('s-ag-2', 'antigravity', '2026-12-01T00:02:00Z', '2026-12-01T00:03:00Z'),
+                    ('s-oc-1', 'opencode',    '2026-12-01T00:04:00Z', '2026-12-01T00:05:00Z');
+                INSERT INTO events (session_id, external_id, seq, timestamp, role, event_type, content, content_size)
+                VALUES
+                    ('s-ag-1', 'e1', 0, '2026-12-01T00:00:10Z', 'user', 'message', 'hi', 2),
+                    ('s-ag-1', 'e2', 1, '2026-12-01T00:00:20Z', 'assistant', 'message', 'ok', 2);
+                INSERT INTO excluded_sessions (session_id, reason, excluded_at)
+                VALUES ('s-ex', 'user_deleted', '1');
+                ",
+            )
+            .unwrap();
+
+        let stats = storage.stats().unwrap();
+        assert_eq!(stats.session_count, 3);
+        assert_eq!(stats.event_count, 2);
+        assert_eq!(stats.excluded_session_count, 1);
+        assert_eq!(stats.cursor_count, 0);
+        assert_eq!(stats.agents.len(), 2);
+        assert_eq!(stats.agents[0].source_agent, "antigravity");
+        assert_eq!(stats.agents[0].sessions, 2);
+        assert_eq!(stats.agents[0].events, 2);
+        assert_eq!(stats.agents[1].source_agent, "opencode");
+        assert_eq!(stats.agents[1].sessions, 1);
+        assert_eq!(stats.agents[1].events, 0);
     }
 }

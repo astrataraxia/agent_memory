@@ -25,39 +25,32 @@ pub struct BatchWriteResult {
 
 impl Storage {
     pub fn is_session_excluded(&self, session_id: &str) -> Result<bool> {
-        let exists: Option<i64> = self
+        let mut stmt = self
             .conn()
-            .query_row(
-                "SELECT 1 FROM excluded_sessions WHERE session_id = ?1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
+            .prepare_cached("SELECT 1 FROM excluded_sessions WHERE session_id = ?1")?;
+        Ok(stmt.exists(params![session_id])?)
     }
 
     pub fn get_cursor(&self, file_path: &str) -> Result<Option<CursorRecord>> {
-        let row = self
-            .conn()
-            .query_row(
-                "SELECT file_path, source_agent, session_id, byte_offset, line_number, file_mtime_ms, file_size, head_sha, tail_sha
-                 FROM ingest_cursors
-                 WHERE file_path = ?1",
-                params![file_path],
-                |r| {
-                    Ok(CursorRecord {
-                        file_path: r.get(0)?,
-                        source_agent: r.get(1)?,
-                        session_id: r.get(2)?,
-                        byte_offset: r.get::<_, i64>(3)? as u64,
-                        line_number: r.get::<_, i64>(4)? as u64,
-                        file_mtime_ms: r.get(5)?,
-                        file_size: r.get::<_, i64>(6)? as u64,
-                        head_sha: r.get(7)?,
-                        tail_sha: r.get(8)?,
-                    })
-                },
-            )
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT file_path, source_agent, session_id, byte_offset, line_number, file_mtime_ms, file_size, head_sha, tail_sha
+             FROM ingest_cursors
+             WHERE file_path = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![file_path], |r| {
+                Ok(CursorRecord {
+                    file_path: r.get(0)?,
+                    source_agent: r.get(1)?,
+                    session_id: r.get(2)?,
+                    byte_offset: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    line_number: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    file_mtime_ms: r.get(5)?,
+                    file_size: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+                    head_sha: r.get(7)?,
+                    tail_sha: r.get(8)?,
+                })
+            })
             .optional()?;
         Ok(row)
     }
@@ -92,11 +85,17 @@ impl Storage {
         replace_existing: bool,
         prune_missing_session_events: bool,
     ) -> Result<BatchWriteResult> {
+        if session.is_none() && events.is_empty() && cursor.is_none() {
+            return Ok(BatchWriteResult::default());
+        }
+
         let tx = self.conn_mut().transaction()?;
         let mut result = BatchWriteResult::default();
 
         if let Some(sess) = session {
-            let sess_sql =
+            // Check ?3 directly instead of excluded.session_kind so NULL incoming kind
+            // does not overwrite an existing non-default kind with the COALESCE fallback.
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO sessions (session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at)
                  VALUES (?1, ?2, COALESCE(?3, 'user'), ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(session_id) DO UPDATE SET
@@ -105,39 +104,46 @@ impl Storage {
                      project_path = COALESCE(excluded.project_path, sessions.project_path),
                      title = COALESCE(excluded.title, sessions.title),
                      started_at = CASE WHEN excluded.started_at < sessions.started_at THEN excluded.started_at ELSE sessions.started_at END,
-                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END";
-            tx.execute(
-                sess_sql,
-                params![
-                    sess.session_id,
-                    sess.source_agent,
-                    sess.session_kind.map(|k| k.as_str()),
-                    sess.parent_session_id,
-                    sess.project_path,
-                    sess.title,
-                    sess.started_at,
-                    sess.updated_at
-                ],
+                     updated_at = CASE WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at ELSE sessions.updated_at END",
             )?;
+            stmt.execute(params![
+                sess.session_id,
+                sess.source_agent,
+                sess.session_kind.map(|k| k.as_str()),
+                sess.parent_session_id,
+                sess.project_path,
+                sess.title,
+                sess.started_at,
+                sess.updated_at
+            ])?;
         }
 
         if prune_missing_session_events {
             if let Some(sess) = session {
-                let keep_ids: HashSet<&str> =
-                    events.iter().map(|ev| ev.external_id.as_str()).collect();
-                let existing: Vec<(i64, String)> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT id, external_id FROM events WHERE session_id = ?1",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![sess.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    rows
-                };
-                let mut del_stmt = tx.prepare_cached("DELETE FROM events WHERE id = ?1")?;
-                for (id, ext_id) in existing {
-                    if !keep_ids.contains(ext_id.as_str()) {
-                        del_stmt.execute(params![id])?;
+                if events.is_empty() {
+                    tx.prepare_cached("DELETE FROM events WHERE session_id = ?1")?
+                        .execute(params![sess.session_id])?;
+                } else {
+                    let keep_ids: HashSet<&str> =
+                        events.iter().map(|ev| ev.external_id.as_str()).collect();
+                    let mut orphan_ids: Vec<i64> = Vec::new();
+                    {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT id, external_id FROM events WHERE session_id = ?1",
+                        )?;
+                        let mut rows = stmt.query(params![sess.session_id])?;
+                        while let Some(row) = rows.next()? {
+                            let ext_id = row.get_ref(1)?.as_str()?;
+                            if !keep_ids.contains(ext_id) {
+                                orphan_ids.push(row.get(0)?);
+                            }
+                        }
+                    }
+                    if !orphan_ids.is_empty() {
+                        let mut del_stmt = tx.prepare_cached("DELETE FROM events WHERE id = ?1")?;
+                        for id in orphan_ids {
+                            del_stmt.execute(params![id])?;
+                        }
                     }
                 }
             }
@@ -176,11 +182,14 @@ impl Storage {
                     OR events.source_byte_offset IS NOT excluded.source_byte_offset
                     OR events.metadata_json IS NOT excluded.metadata_json"
             } else {
-                "INSERT OR IGNORE INTO events (
+                // Scope conflict handling to external_id (rather than INSERT OR IGNORE) so
+                // FK or other constraint violations surface instead of being silently dropped.
+                "INSERT INTO events (
                     session_id, external_id, seq, timestamp, role, event_type,
                     tool_name, content, content_size, truncated, source_file,
                     source_line, source_byte_offset, metadata_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(external_id) DO NOTHING"
             };
             let mut stmt = tx.prepare_cached(sql)?;
 
@@ -195,7 +204,7 @@ impl Storage {
                     ev.tool_name,
                     ev.content,
                     ev.content_size,
-                    if ev.truncated { 1i64 } else { 0i64 },
+                    i64::from(ev.truncated),
                     ev.source_file,
                     ev.source_line,
                     ev.source_byte_offset,
@@ -211,7 +220,7 @@ impl Storage {
 
         if let Some(cur) = cursor {
             let now = unix_now_string();
-            tx.execute(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO ingest_cursors (
                     file_path, source_agent, session_id, byte_offset, line_number,
                     file_mtime_ms, file_size, head_sha, tail_sha, updated_at
@@ -226,19 +235,19 @@ impl Storage {
                     head_sha = excluded.head_sha,
                     tail_sha = excluded.tail_sha,
                     updated_at = excluded.updated_at",
-                params![
-                    cur.file_path,
-                    cur.source_agent,
-                    cur.session_id,
-                    cur.byte_offset as i64,
-                    cur.line_number as i64,
-                    cur.file_mtime_ms,
-                    cur.file_size as i64,
-                    cur.head_sha,
-                    cur.tail_sha,
-                    now,
-                ],
             )?;
+            stmt.execute(params![
+                cur.file_path,
+                cur.source_agent,
+                cur.session_id,
+                i64::try_from(cur.byte_offset).unwrap_or(i64::MAX),
+                i64::try_from(cur.line_number).unwrap_or(i64::MAX),
+                cur.file_mtime_ms,
+                i64::try_from(cur.file_size).unwrap_or(i64::MAX),
+                cur.head_sha,
+                cur.tail_sha,
+                now,
+            ])?;
         }
 
         tx.commit()?;
@@ -249,7 +258,26 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::SessionKind;
+    use crate::domain::{EventType, Role, SessionKind};
+
+    fn sample_event(session_id: &str, external_id: &str, seq: i64, content: &str) -> EventInput {
+        EventInput {
+            session_id: session_id.into(),
+            external_id: external_id.into(),
+            seq,
+            timestamp: "2026-12-01T00:00:00Z".into(),
+            role: Role::User,
+            event_type: EventType::Message,
+            tool_name: None,
+            content: content.into(),
+            content_size: content.len() as i64,
+            truncated: false,
+            source_file: None,
+            source_line: None,
+            source_byte_offset: None,
+            metadata_json: None,
+        }
+    }
 
     #[test]
     fn incremental_write_updates_non_null_session_metadata() {
@@ -347,5 +375,88 @@ mod tests {
                 Some("Title".into()),
             )
         );
+    }
+
+    #[test]
+    fn write_batch_dedups_external_id_and_rejects_missing_session_fk() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let sess = SessionRecord {
+            session_id: "sess-fk".into(),
+            source_agent: "antigravity".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: None,
+            title: None,
+            started_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        let ev = sample_event("sess-fk", "ext-1", 0, "hello");
+        let first = storage
+            .write_batch(Some(&sess), std::slice::from_ref(&ev), None)
+            .unwrap();
+        assert_eq!(first.inserted, 1);
+        assert_eq!(first.skipped, 0);
+
+        let dup = storage.write_batch(Some(&sess), &[ev], None).unwrap();
+        assert_eq!(dup.inserted, 0);
+        assert_eq!(dup.skipped, 1);
+
+        let orphan = sample_event("missing-session", "ext-orphan", 0, "orphan");
+        assert!(storage.write_batch(None, &[orphan], None).is_err());
+    }
+
+    #[test]
+    fn replace_session_events_updates_prunes_orphans_and_clears_when_empty() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let sess = SessionRecord {
+            session_id: "sess-replace".into(),
+            source_agent: "opencode".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: None,
+            title: None,
+            started_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        let cursor = CursorRecord {
+            file_path: "opencode:sess-replace".into(),
+            source_agent: "opencode".into(),
+            session_id: Some("sess-replace".into()),
+            byte_offset: 2,
+            line_number: 2,
+            file_mtime_ms: 100,
+            file_size: 0,
+            head_sha: None,
+            tail_sha: None,
+        };
+
+        let r1 = storage
+            .replace_session_events(
+                &sess,
+                &[
+                    sample_event("sess-replace", "ext-a", 0, "first"),
+                    sample_event("sess-replace", "ext-b", 1, "second"),
+                ],
+                &cursor,
+            )
+            .unwrap();
+        assert_eq!((r1.inserted, r1.skipped), (2, 0));
+
+        let r2 = storage
+            .replace_session_events(
+                &sess,
+                &[
+                    sample_event("sess-replace", "ext-a", 0, "first"),
+                    sample_event("sess-replace", "ext-c", 2, "third"),
+                ],
+                &cursor,
+            )
+            .unwrap();
+        assert_eq!((r2.inserted, r2.skipped), (1, 1));
+        assert_eq!(storage.stats().unwrap().event_count, 2);
+
+        let r3 = storage.replace_session_events(&sess, &[], &cursor).unwrap();
+        assert_eq!((r3.inserted, r3.skipped), (0, 0));
+        assert_eq!(storage.stats().unwrap().event_count, 0);
     }
 }

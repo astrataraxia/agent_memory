@@ -5,6 +5,19 @@ use anyhow::Result;
 use rusqlite::params;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::str::FromStr;
+
+const UNASSIGNED_PROJECT_LABEL: &str = "(unassigned)";
+const DEFAULT_PROJECT_REPORT_LIMIT: i64 = 30;
+
+fn parse_db_enum<T: FromStr>(col_idx: usize, raw: String) -> rusqlite::Result<T>
+where
+    T::Err: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    raw.parse::<T>().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(col_idx, rusqlite::types::Type::Text, err.into())
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EventBreakdownRow {
@@ -90,25 +103,9 @@ impl Storage {
         )?;
         let rows = stmt
             .query_map([], |row| {
-                let role_str: String = row.get(0)?;
-                let type_str: String = row.get(1)?;
-                let role = role_str.parse().map_err(|err: anyhow::Error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        err.into(),
-                    )
-                })?;
-                let event_type = type_str.parse().map_err(|err: anyhow::Error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        err.into(),
-                    )
-                })?;
                 Ok(EventBreakdownRow {
-                    role,
-                    event_type,
+                    role: parse_db_enum(0, row.get(0)?)?,
+                    event_type: parse_db_enum(1, row.get(1)?)?,
                     count: row.get(2)?,
                     total_bytes: row.get(3)?,
                 })
@@ -118,6 +115,10 @@ impl Storage {
     }
 
     pub fn report_daily_activity(&self, days: i64) -> Result<Vec<DailyActivityRow>> {
+        if days <= 0 {
+            return Ok(Vec::new());
+        }
+        let days_usize = usize::try_from(days).unwrap_or(usize::MAX);
         let mut by_day: BTreeMap<String, (i64, i64)> = BTreeMap::new();
 
         {
@@ -154,41 +155,49 @@ impl Storage {
             }
         }
 
-        let mut all: Vec<DailyActivityRow> = by_day
+        let skip = by_day.len().saturating_sub(days_usize);
+        let all = by_day
             .into_iter()
+            .skip(skip)
             .map(|(day, (events, usage_calls))| DailyActivityRow {
                 day,
                 events,
                 usage_calls,
             })
             .collect();
-        if all.len() > days as usize {
-            all = all.split_off(all.len() - days as usize);
-        }
         Ok(all)
     }
 
     pub fn report_projects(&self) -> Result<Vec<ProjectStatRow>> {
+        // Pre-aggregate events per session on idx_events_session_seq to avoid
+        // COUNT(DISTINCT session_id) across every joined event row.
         let mut stmt = self.conn().prepare(
-            "SELECT COALESCE(NULLIF(TRIM(s.project_path), ''), '(unassigned)') AS proj,
-                    COUNT(DISTINCT s.session_id) AS sessions,
-                    COUNT(e.id) AS events,
+            "SELECT COALESCE(NULLIF(TRIM(s.project_path), ''), ?1) AS proj,
+                    COUNT(*) AS sessions,
+                    COALESCE(SUM(ec.cnt), 0) AS events,
                     MAX(s.updated_at) AS last_updated
              FROM sessions s
-             LEFT JOIN events e ON e.session_id = s.session_id
+             LEFT JOIN (
+                 SELECT session_id, COUNT(*) AS cnt
+                 FROM events
+                 GROUP BY session_id
+             ) ec ON ec.session_id = s.session_id
              GROUP BY proj
              ORDER BY events DESC
-             LIMIT 30",
+             LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok(ProjectStatRow {
-                    project_path: row.get(0)?,
-                    sessions: row.get(1)?,
-                    events: row.get(2)?,
-                    last_updated: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                })
-            })?
+            .query_map(
+                params![UNASSIGNED_PROJECT_LABEL, DEFAULT_PROJECT_REPORT_LIMIT],
+                |row| {
+                    Ok(ProjectStatRow {
+                        project_path: row.get(0)?,
+                        sessions: row.get(1)?,
+                        events: row.get(2)?,
+                        last_updated: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    })
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -198,7 +207,11 @@ impl Storage {
         since_secs: Option<i64>,
         limit: usize,
     ) -> Result<Vec<QueryStatRow>> {
-        let (time_filter, bind_time) = since_where_clause(since_secs, "ts", 2, "AND");
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let (time_filter, bind_time) = since_where_clause(since_secs, "ts", 4, "AND");
         let sql = format!(
             "SELECT TRIM(query) AS q,
                     COUNT(*) AS calls,
@@ -206,30 +219,39 @@ impl Storage {
                     SUM(CASE WHEN result_count = 0 THEN 1 ELSE 0 END) AS zero_count,
                     MAX(ts) AS last_ts
              FROM usage_log
-             WHERE tool_name IN ('{}', '{}')
+             WHERE tool_name IN (?2, ?3)
                AND query IS NOT NULL
                AND TRIM(query) != ''
                {}
              GROUP BY LOWER(TRIM(query))
              ORDER BY calls DESC, last_ts DESC
              LIMIT ?1",
-            TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, time_filter
+            time_filter
         );
         let mut stmt = self.conn().prepare(&sql)?;
-        let mut rows = match bind_time {
-            Some(t) => stmt.query(params![limit as i64, t])?,
-            None => stmt.query(params![limit as i64])?,
-        };
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(QueryStatRow {
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(QueryStatRow {
                 query: row.get(0)?,
                 calls: row.get(1)?,
                 avg_results: row.get(2)?,
                 zero_count: row.get(3)?,
                 last_ts: row.get(4)?,
-            });
-        }
+            })
+        };
+        let out = match bind_time {
+            Some(t) => stmt
+                .query_map(
+                    params![limit_i64, TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, t],
+                    map_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt
+                .query_map(
+                    params![limit_i64, TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH],
+                    map_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
         Ok(out)
     }
 
@@ -238,14 +260,18 @@ impl Storage {
         since_secs: Option<i64>,
         limit: usize,
     ) -> Result<Vec<ZeroResultQueryRow>> {
-        let (time_filter, bind_time) = since_where_clause(since_secs, "ts", 2, "AND");
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let (time_filter, bind_time) = since_where_clause(since_secs, "ts", 4, "AND");
         let sql = format!(
             "SELECT TRIM(query) AS q,
                     COUNT(*) AS cnt,
                     MAX(caller_agent) AS caller_agent,
                     MAX(ts) AS last_ts
              FROM usage_log
-             WHERE tool_name IN ('{}', '{}')
+             WHERE tool_name IN (?2, ?3)
                AND result_count = 0
                AND query IS NOT NULL
                AND TRIM(query) != ''
@@ -253,22 +279,31 @@ impl Storage {
              GROUP BY LOWER(TRIM(query))
              ORDER BY cnt DESC, last_ts DESC
              LIMIT ?1",
-            TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, time_filter
+            time_filter
         );
         let mut stmt = self.conn().prepare(&sql)?;
-        let mut rows = match bind_time {
-            Some(t) => stmt.query(params![limit as i64, t])?,
-            None => stmt.query(params![limit as i64])?,
-        };
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(ZeroResultQueryRow {
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(ZeroResultQueryRow {
                 query: row.get(0)?,
                 count: row.get(1)?,
                 caller_agent: row.get(2)?,
                 last_ts: row.get(3)?,
-            });
-        }
+            })
+        };
+        let out = match bind_time {
+            Some(t) => stmt
+                .query_map(
+                    params![limit_i64, TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, t],
+                    map_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt
+                .query_map(
+                    params![limit_i64, TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH],
+                    map_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
         Ok(out)
     }
 
@@ -277,6 +312,10 @@ impl Storage {
         since_secs: Option<i64>,
         limit: usize,
     ) -> Result<Vec<RecentUsageRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let (time_filter, bind_time) = since_where_clause(since_secs, "u.ts", 2, "WHERE");
         let sql = format!(
             "SELECT u.id, u.ts, u.caller_agent, u.tool_name, u.query, u.result_count, u.latency_ms,
@@ -288,14 +327,9 @@ impl Storage {
             time_filter
         );
         let mut stmt = self.conn().prepare(&sql)?;
-        let mut rows = match bind_time {
-            Some(t) => stmt.query(params![limit as i64, t])?,
-            None => stmt.query(params![limit as i64])?,
-        };
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
+        let map_row = |row: &rusqlite::Row<'_>| {
             let followed: i64 = row.get(7)?;
-            out.push(RecentUsageRow {
+            Ok(RecentUsageRow {
                 id: row.get(0)?,
                 ts: row.get(1)?,
                 caller_agent: row.get(2)?,
@@ -304,8 +338,16 @@ impl Storage {
                 result_count: row.get(5)?,
                 latency_ms: row.get(6)?,
                 followed_up: followed != 0,
-            });
-        }
+            })
+        };
+        let out = match bind_time {
+            Some(t) => stmt
+                .query_map(params![limit_i64, t], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt
+                .query_map(params![limit_i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
         Ok(out)
     }
 
@@ -314,10 +356,14 @@ impl Storage {
         limit: usize,
         include_subagents: bool,
     ) -> Result<Vec<SessionReportRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let where_clause = if include_subagents {
             ""
         } else {
-            "WHERE s.session_kind = 'user'"
+            "WHERE s.session_kind = ?2"
         };
         let sql = format!(
             "SELECT s.session_id, s.source_agent, s.session_kind, s.parent_session_id,
@@ -332,23 +378,107 @@ impl Storage {
             where_clause
         );
         let mut stmt = self.conn().prepare(&sql)?;
-        let rows = stmt
-            .query_map([limit as i64], |row| {
-                let kind_str: String = row.get(2)?;
-                Ok(SessionReportRow {
-                    session_id: row.get(0)?,
-                    source_agent: row.get(1)?,
-                    session_kind: kind_str.parse().unwrap_or(SessionKind::User),
-                    parent_session_id: row.get(3)?,
-                    project_path: row.get(4)?,
-                    title: row.get(5)?,
-                    started_at: row.get(6)?,
-                    updated_at: row.get(7)?,
-                    event_count: row.get(8)?,
-                    subagent_count: row.get(9)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let map_row = |row: &rusqlite::Row<'_>| {
+            let kind_str: String = row.get(2)?;
+            Ok(SessionReportRow {
+                session_id: row.get(0)?,
+                source_agent: row.get(1)?,
+                session_kind: kind_str.parse().unwrap_or(SessionKind::User),
+                parent_session_id: row.get(3)?,
+                project_path: row.get(4)?,
+                title: row.get(5)?,
+                started_at: row.get(6)?,
+                updated_at: row.get(7)?,
+                event_count: row.get(8)?,
+                subagent_count: row.get(9)?,
+            })
+        };
+        let rows = if include_subagents {
+            stmt.query_map(params![limit_i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map(params![limit_i64, SessionKind::User.as_str()], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{EventInput, SearchResult, SessionRecord};
+
+    #[test]
+    fn report_queries_handle_zero_negative_limits_and_unassigned_projects() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let s1 = SessionRecord {
+            session_id: "s-proj".into(),
+            source_agent: "antigravity".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: Some("/repo/app".into()),
+            title: Some("With events".into()),
+            started_at: "2026-12-10T00:00:00Z".into(),
+            updated_at: "2026-12-10T00:05:00Z".into(),
+        };
+        let s2 = SessionRecord {
+            session_id: "s-empty".into(),
+            source_agent: "opencode".into(),
+            session_kind: Some(SessionKind::User),
+            parent_session_id: None,
+            project_path: Some("   ".into()),
+            title: Some("No events".into()),
+            started_at: "2026-12-11T00:00:00Z".into(),
+            updated_at: "2026-12-11T00:05:00Z".into(),
+        };
+        let events = [EventInput {
+            session_id: "s-proj".into(),
+            external_id: "e-1".into(),
+            seq: 0,
+            timestamp: "2026-12-10T00:01:00Z".into(),
+            role: Role::User,
+            event_type: EventType::Message,
+            tool_name: None,
+            content: "hello".into(),
+            content_size: 5,
+            truncated: false,
+            source_file: None,
+            source_line: None,
+            source_byte_offset: None,
+            metadata_json: None,
+        }];
+        storage.write_batch(Some(&s1), &events, None).unwrap();
+        storage.write_batch(Some(&s2), &[], None).unwrap();
+
+        let empty_res = SearchResult {
+            hits: Vec::new(),
+            relaxed_or: false,
+            candidates: Vec::new(),
+        };
+        storage
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "missing", &empty_res, 5)
+            .unwrap();
+
+        assert!(storage.report_daily_activity(0).unwrap().is_empty());
+        assert!(storage.report_daily_activity(-5).unwrap().is_empty());
+        assert_eq!(storage.report_daily_activity(1).unwrap().len(), 1);
+
+        let projects = storage.report_projects().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].project_path, "/repo/app");
+        assert_eq!(projects[0].sessions, 1);
+        assert_eq!(projects[0].events, 1);
+        assert_eq!(projects[1].project_path, UNASSIGNED_PROJECT_LABEL);
+        assert_eq!(projects[1].sessions, 1);
+        assert_eq!(projects[1].events, 0);
+
+        assert!(storage.report_top_queries(None, 0).unwrap().is_empty());
+        assert!(storage
+            .report_zero_result_queries(None, 0)
+            .unwrap()
+            .is_empty());
+        assert!(storage.report_recent_usage(None, 0).unwrap().is_empty());
+        assert!(storage.report_sessions(0, true).unwrap().is_empty());
     }
 }

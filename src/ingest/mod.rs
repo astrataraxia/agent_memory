@@ -15,6 +15,8 @@ use crate::storage::Storage;
 use crate::text::{normalize_newlines, sanitize_single_line};
 use anyhow::Result;
 use serde_json::Value;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,6 +25,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BATCH_COMMIT_SIZE: usize = 500;
 const FINGERPRINT_WINDOW: u64 = 4096;
 const RACY_SYNC_WINDOW_MS: i64 = 2000;
+const RACY_MTIME_SENTINEL: i64 = -1;
+const SYNC_LOCK_SUFFIX: &str = ".sync.lock";
+const IN_MEMORY_DB_PATH: &str = ":memory:";
+const MAX_SESSION_TITLE_BYTES: usize = 120;
+const SELF_MCP_SERVER_NAME: &str = "agent_memory";
+const FILE_READER_BUFFER_BYTES: usize = 64 * 1024;
+const LINE_BUF_INIT_CAPACITY: usize = 4096;
+const MAX_RETAINED_LINE_BUF_BYTES: usize = 1024 * 1024;
 
 const SPECIFIC_SELF_MEMORY_TOOLS: &[&str] = &[
     TOOL_SEARCH_MEMORY,
@@ -43,6 +53,8 @@ const TOOL_NAME_SEPARATORS: &[&str] = &["::", "__", ":", "/", "_", "-", "."];
 
 /// OS-level non-blocking cross-process lock guard for synchronizing writes across
 /// multiple concurrent IDE/MCP/CLI processes sharing the same SQLite database.
+/// The lock file is intentionally left on disk on drop to avoid an inode-unlink race;
+/// the OS kernel automatically releases the lock on normal drop or process crash.
 pub struct SyncLockGuard {
     _file: Option<File>,
 }
@@ -50,7 +62,7 @@ pub struct SyncLockGuard {
 /// Attempts to acquire an exclusive non-blocking OS lock for `<db_path>.sync.lock`.
 /// Returns `Ok(Some(guard))` if acquired, or `Ok(None)` if another process is currently syncing.
 pub fn try_acquire_sync_lock(db_path: &Path) -> Result<Option<SyncLockGuard>> {
-    if db_path == Path::new(":memory:") {
+    if db_path == Path::new(IN_MEMORY_DB_PATH) {
         return Ok(Some(SyncLockGuard { _file: None }));
     }
     if let Some(parent) = db_path.parent() {
@@ -58,7 +70,9 @@ pub fn try_acquire_sync_lock(db_path: &Path) -> Result<Option<SyncLockGuard>> {
             fs::create_dir_all(parent)?;
         }
     }
-    let lock_path = PathBuf::from(format!("{}.sync.lock", db_path.display()));
+    let mut lock_os = db_path.as_os_str().to_os_string();
+    lock_os.push(SYNC_LOCK_SUFFIX);
+    let lock_path = PathBuf::from(lock_os);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -120,28 +134,76 @@ pub(crate) fn maybe_redact(text: &str, enabled: bool) -> String {
 }
 
 pub(crate) fn derive_session_title(user_text: &str) -> String {
-    let norm = normalize_newlines(user_text);
-    let first_line = norm
-        .lines()
+    // Only normalize full text when NUL bytes are present (NUL is removed rather than turned into a space).
+    let text: Cow<'_, str> = if user_text.contains('\0') {
+        Cow::Owned(normalize_newlines(user_text))
+    } else {
+        Cow::Borrowed(user_text)
+    };
+    let first_line = text
+        .split(['\n', '\r'])
         .map(sanitize_single_line)
         .find(|l| !l.is_empty())
-        .unwrap_or_else(|| sanitize_single_line(&norm));
+        .unwrap_or_default();
     let cleaned = first_line
         .trim_matches(|c| matches!(c, '#' | '*' | '`' | ' '))
         .trim();
-    let max_bytes = 120;
-    if cleaned.len() <= max_bytes {
-        cleaned.to_string()
+    if cleaned.len() <= MAX_SESSION_TITLE_BYTES {
+        if cleaned.len() == first_line.len() {
+            first_line
+        } else {
+            cleaned.to_string()
+        }
     } else {
-        let end = floor_char_boundary(cleaned, max_bytes);
-        format!("{}…", &cleaned[..end])
+        let end = floor_char_boundary(cleaned, MAX_SESSION_TITLE_BYTES);
+        let mut out = String::with_capacity(end + '…'.len_utf8());
+        out.push_str(&cleaned[..end]);
+        out.push('…');
+        out
     }
 }
 
-pub(crate) fn is_self_memory_tool(name: &str, args: &Value) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, ascii_suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(ascii_suffix.len())?;
+    // `ascii_suffix` is pure ASCII, so matching bytes guarantee `split` is a UTF-8 boundary.
+    if s.as_bytes()[split..].eq_ignore_ascii_case(ascii_suffix.as_bytes()) {
+        Some(&s[..split])
+    } else {
+        None
+    }
+}
 
-    if lower == "call_mcp_tool" {
+fn normalize_server_byte(b: u8) -> u8 {
+    if b == b'-' {
+        b'_'
+    } else {
+        b.to_ascii_lowercase()
+    }
+}
+
+fn eq_ignore_ascii_case_and_dash(candidate: &str, normalized_ascii: &str) -> bool {
+    let a = candidate.as_bytes();
+    let b = normalized_ascii.as_bytes();
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| normalize_server_byte(x) == y)
+}
+
+fn contains_ignore_ascii_case_and_dash(haystack: &str, normalized_ascii: &str) -> bool {
+    let needle = normalized_ascii.as_bytes();
+    haystack.as_bytes().windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle.iter())
+            .all(|(&x, &y)| normalize_server_byte(x) == y)
+    })
+}
+
+pub(crate) fn is_self_memory_tool(name: &str, args: &Value) -> bool {
+    let trimmed = name.trim();
+
+    if trimmed.eq_ignore_ascii_case("call_mcp_tool") {
         if let Some(obj) = args.as_object() {
             for key in ["ServerName", "server_name", "server"] {
                 if let Some(val) = obj
@@ -150,13 +212,16 @@ pub(crate) fn is_self_memory_tool(name: &str, args: &Value) -> bool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    return val.to_ascii_lowercase().replace('-', "_") == "agent_memory";
+                    return eq_ignore_ascii_case_and_dash(val, SELF_MCP_SERVER_NAME);
                 }
             }
             for key in ["ToolName", "tool_name", "tool"] {
                 if let Some(val) = obj.get(key).and_then(Value::as_str) {
-                    let norm = val.trim().to_ascii_lowercase();
-                    if ALL_SELF_MEMORY_TOOLS.contains(&norm.as_str()) {
+                    let tool_name = val.trim();
+                    if ALL_SELF_MEMORY_TOOLS
+                        .iter()
+                        .any(|t| tool_name.eq_ignore_ascii_case(t))
+                    {
                         return true;
                     }
                 }
@@ -166,25 +231,20 @@ pub(crate) fn is_self_memory_tool(name: &str, args: &Value) -> bool {
     }
 
     for tool in SPECIFIC_SELF_MEMORY_TOOLS {
-        if lower == *tool {
-            return true;
-        }
-        for sep in TOOL_NAME_SEPARATORS {
-            if let Some(prefix) = lower.strip_suffix(tool) {
-                if prefix.ends_with(sep) {
-                    return true;
-                }
+        if let Some(prefix) = strip_suffix_ignore_ascii_case(trimmed, tool) {
+            if prefix.is_empty() || TOOL_NAME_SEPARATORS.iter().any(|sep| prefix.ends_with(sep)) {
+                return true;
             }
         }
     }
 
-    if lower == TOOL_QUERY_SQL {
-        return true;
-    }
-    if let Some(prefix) = lower.strip_suffix(TOOL_QUERY_SQL) {
+    if let Some(prefix) = strip_suffix_ignore_ascii_case(trimmed, TOOL_QUERY_SQL) {
+        if prefix.is_empty() {
+            return true;
+        }
         for sep in TOOL_NAME_SEPARATORS {
             if let Some(ns) = prefix.strip_suffix(sep) {
-                if ns.replace('-', "_").contains("agent_memory") {
+                if contains_ignore_ascii_case_and_dash(ns, SELF_MCP_SERVER_NAME) {
                     return true;
                 }
             }
@@ -292,9 +352,8 @@ pub fn sync_all(
             continue;
         }
 
-        let file_key = file.file_path.to_string_lossy().to_string();
+        let file_key = file.file_path.to_string_lossy();
         let existing_cursor = storage.get_cursor(&file_key)?;
-        let now_ms = current_unix_ms();
 
         if let Some(cur) = &existing_cursor {
             if cur.file_mtime_ms >= 0
@@ -309,13 +368,15 @@ pub fn sync_all(
         let start = match existing_cursor {
             Some(cur) if can_resume_cursor(&file.file_path, file.file_size, &cur)? => {
                 if cur.byte_offset == file.file_size {
-                    // File was in the racily-clean window (or mtime touched without content change)
-                    // and its head/tail fingerprints still match -> unchanged.
-                    if cur.file_mtime_ms < 0
-                        && now_ms.saturating_sub(file.file_mtime_ms) > RACY_SYNC_WINDOW_MS
+                    // Racily-clean or mtime-touched unchanged file whose fingerprints still match;
+                    // settle mtime/size once outside the racy window so future syncs hit the O(1) fast path.
+                    if current_unix_ms().saturating_sub(file.file_mtime_ms) > RACY_SYNC_WINDOW_MS
+                        && (cur.file_mtime_ms != file.file_mtime_ms
+                            || cur.file_size != file.file_size)
                     {
                         let settled = CursorRecord {
                             file_mtime_ms: file.file_mtime_ms,
+                            file_size: file.file_size,
                             ..cur
                         };
                         let _ = storage.write_batch(None, &[], Some(&settled))?;
@@ -330,7 +391,8 @@ pub fn sync_all(
             _ => FileCursorStart { offset: 0, line: 0 },
         };
 
-        let file_result = sync_single_file(storage, adapter, &file, start, cfg, &deadline)?;
+        let file_result =
+            sync_single_file(storage, adapter, &file, &file_key, start, cfg, &deadline)?;
 
         report.files_synced += 1;
         report.events_inserted += file_result.inserted;
@@ -373,13 +435,14 @@ fn sync_single_file(
     storage: &mut Storage,
     adapter: &antigravity::AntigravityAdapter,
     file: &DiscoveredFile,
+    file_key: &str,
     start: FileCursorStart,
     cfg: &Config,
     deadline: &SyncDeadline,
 ) -> Result<FileSyncResult> {
     let mut fh = File::open(&file.file_path)?;
     fh.seek(SeekFrom::Start(start.offset))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
+    let mut reader = BufReader::with_capacity(FILE_READER_BUFFER_BYTES, fh);
 
     let mut current_offset = start.offset;
     let mut current_line = start.line;
@@ -389,10 +452,14 @@ fn sync_single_file(
     let mut total_inserted = 0usize;
     let mut total_skipped = 0usize;
     let mut stopped_by_budget = false;
-    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(LINE_BUF_INIT_CAPACITY);
 
     loop {
-        raw_buf.clear();
+        if raw_buf.capacity() > MAX_RETAINED_LINE_BUF_BYTES {
+            raw_buf = Vec::with_capacity(LINE_BUF_INIT_CAPACITY);
+        } else {
+            raw_buf.clear();
+        }
         let line_start_offset = current_offset;
         let bytes_read = reader.read_until(b'\n', &mut raw_buf)?;
         if bytes_read == 0 {
@@ -428,7 +495,21 @@ fn sync_single_file(
         }
 
         if pending_events.len() >= BATCH_COMMIT_SIZE {
-            let cursor = build_cursor_record(file, current_offset, current_line)?;
+            // Hash the already-open file descriptor (restoring its OS offset without disturbing
+            // BufReader's internal buffer) so mid-sync file rotation cannot mismatch fingerprints.
+            let cursor = {
+                let inner = reader.get_mut();
+                let saved_pos = inner.stream_position()?;
+                let cursor = build_cursor_record(
+                    inner,
+                    file,
+                    file_key,
+                    current_offset,
+                    current_line,
+                )?;
+                inner.seek(SeekFrom::Start(saved_pos))?;
+                cursor
+            };
             let res =
                 storage.write_batch(merged_session.as_ref(), &pending_events, Some(&cursor))?;
             total_inserted += res.inserted;
@@ -443,7 +524,14 @@ fn sync_single_file(
     }
 
     if !stopped_by_budget {
-        let cursor = build_cursor_record(file, current_offset, current_line)?;
+        let mut inner = reader.into_inner();
+        let cursor = build_cursor_record(
+            &mut inner,
+            file,
+            file_key,
+            current_offset,
+            current_line,
+        )?;
         let res = storage.write_batch(merged_session.as_ref(), &pending_events, Some(&cursor))?;
         total_inserted += res.inserted;
         total_skipped += res.skipped;
@@ -492,32 +580,29 @@ fn current_unix_ms() -> i64 {
 }
 
 fn build_cursor_record(
+    fh: &mut File,
     file: &DiscoveredFile,
+    file_key: &str,
     byte_offset: u64,
     line_number: u64,
 ) -> Result<CursorRecord> {
-    let (head_sha, tail_sha) = if byte_offset > 0 {
-        let mut fh = File::open(&file.file_path)?;
-        compute_file_fingerprints(&mut fh, byte_offset)?
-    } else {
-        (None, None)
-    };
+    let (head_sha, tail_sha) = compute_file_fingerprints(fh, byte_offset)?;
 
     let now_ms = current_unix_ms();
     let stored_mtime_ms = if now_ms.saturating_sub(file.file_mtime_ms) <= RACY_SYNC_WINDOW_MS {
-        -1
+        RACY_MTIME_SENTINEL
     } else {
         file.file_mtime_ms
     };
 
     Ok(CursorRecord {
-        file_path: file.file_path.to_string_lossy().to_string(),
+        file_path: file_key.to_string(),
         source_agent: file.source_agent.clone(),
         session_id: Some(file.session_id.clone()),
         byte_offset,
         line_number,
         file_mtime_ms: stored_mtime_ms,
-        file_size: file.file_size,
+        file_size: file.file_size.max(byte_offset),
         head_sha,
         tail_sha,
     })
@@ -529,11 +614,15 @@ fn can_resume_cursor(file_path: &Path, file_size: u64, cur: &CursorRecord) -> Re
     }
 
     let mut fh = File::open(file_path)?;
-    // Verify the byte immediately preceding byte_offset is a newline boundary.
+    // Ensure resume starts at a line boundary rather than mid-line after a rewrite.
     fh.seek(SeekFrom::Start(cur.byte_offset - 1))?;
     let mut boundary = [0u8; 1];
     if fh.read(&mut boundary)? != 1 || boundary[0] != b'\n' {
         return Ok(false);
+    }
+
+    if cur.head_sha.is_none() && cur.tail_sha.is_none() {
+        return Ok(true);
     }
 
     let (head_sha, tail_sha) = compute_file_fingerprints(&mut fh, cur.byte_offset)?;
@@ -555,11 +644,11 @@ fn compute_file_fingerprints(
         return Ok((None, None));
     }
 
+    let mut buf = [0u8; FINGERPRINT_WINDOW as usize];
     let head_len = offset.min(FINGERPRINT_WINDOW) as usize;
     fh.seek(SeekFrom::Start(0))?;
-    let mut head_buf = vec![0u8; head_len];
-    fh.read_exact(&mut head_buf)?;
-    let head_sha = sha256_hex(&head_buf);
+    fh.read_exact(&mut buf[..head_len])?;
+    let head_sha = sha256_hex(&buf[..head_len]);
 
     let tail_start = offset.saturating_sub(FINGERPRINT_WINDOW);
     let tail_len = (offset - tail_start) as usize;
@@ -567,9 +656,8 @@ fn compute_file_fingerprints(
         head_sha.clone()
     } else {
         fh.seek(SeekFrom::Start(tail_start))?;
-        let mut tail_buf = vec![0u8; tail_len];
-        fh.read_exact(&mut tail_buf)?;
-        sha256_hex(&tail_buf)
+        fh.read_exact(&mut buf[..tail_len])?;
+        sha256_hex(&buf[..tail_len])
     };
 
     Ok((Some(head_sha), Some(tail_sha)))
@@ -578,6 +666,40 @@ fn compute_file_fingerprints(
 /// Minimal FIPS 180-4 SHA-256 implementation (zero external dependencies)
 /// used for deterministic 4KB head/tail file cursor fingerprinting.
 fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let (full_blocks, rem) = data.as_chunks::<64>();
+    for block in full_blocks {
+        sha256_compress(&mut h, block);
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let (tail_blocks, _) = tail.as_chunks::<64>();
+    if rem.len() < 56 {
+        let mut block = tail_blocks[0];
+        block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut h, &block);
+    } else {
+        let mut second = tail_blocks[1];
+        second[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut h, &tail_blocks[0]);
+        sha256_compress(&mut h, &second);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        let _ = write!(out, "{:08x}", word);
+    }
+    out
+}
+
+fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -591,78 +713,56 @@ fn sha256_hex(data: &[u8]) -> String {
         0xc67178f2,
     ];
 
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+    let mut w = [0u32; 64];
+    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*word);
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
     }
 
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{:08x}", word);
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
     }
-    out
+
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn sha256_matches_standard_test_vectors() {
@@ -674,5 +774,48 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // 55 bytes (single-block padding boundary)
+        assert_eq!(
+            sha256_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        // 56 bytes (NIST 2-block padding boundary vector)
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 64 bytes (exact block multiple)
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
+
+    #[test]
+    fn derive_session_title_handles_cr_nul_and_empty_inputs() {
+        assert_eq!(derive_session_title("   \r\n\t\r  "), "");
+        assert_eq!(derive_session_title("first\rsecond"), "first");
+        assert_eq!(derive_session_title("foo\0bar\nbaz"), "foobar");
+        assert_eq!(derive_session_title("  plain title  "), "plain title");
+    }
+
+    #[test]
+    fn is_self_memory_tool_handles_case_separators_and_unicode() {
+        assert!(is_self_memory_tool("SEARCH_MEMORY", &Value::Null));
+        assert!(is_self_memory_tool("MCP__Agent-Memory__Query_SQL", &Value::Null));
+        assert!(!is_self_memory_tool("mcp__postgres__query_sql", &Value::Null));
+        assert!(!is_self_memory_tool("한글_search_tool", &Value::Null));
+        assert!(is_self_memory_tool(
+            "CALL_MCP_TOOL",
+            &json!({"server": "Agent-Memory", "tool": "anything"})
+        ));
+        assert!(!is_self_memory_tool(
+            "call_mcp_tool",
+            &json!({"ServerName": "postgres", "ToolName": "query_sql"})
+        ));
+        assert!(is_self_memory_tool(
+            "call_mcp_tool",
+            &json!({"ToolName": "GET_EVENT_DETAIL"})
+        ));
     }
 }

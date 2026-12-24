@@ -1,3 +1,10 @@
+use std::fmt::Write as _;
+
+const BASE64_MARKER: &str = "base64,";
+const MIN_BASE64_BLOB_BYTES: usize = 512;
+const MAX_STRIP_INIT_CAPACITY: usize = 32_768;
+const TRUNCATION_NOTICE_OVERHEAD_BYTES: usize = 96;
+
 /// Find the largest valid UTF-8 char boundary <= `index`.
 pub fn floor_char_boundary(s: &str, index: usize) -> usize {
     if index >= s.len() {
@@ -43,44 +50,52 @@ pub fn truncate_head_tail(text: &str, max_bytes: usize) -> (String, bool) {
     let head = &text[..head_end];
     let tail = &text[tail_start..];
 
-    let combined = format!(
-        "{}\n\n... [truncated {} bytes; call get_event_detail(full=true) to read original] ...\n\n{}",
-        head, omitted, tail
+    let mut combined =
+        String::with_capacity(head.len() + tail.len() + TRUNCATION_NOTICE_OVERHEAD_BYTES);
+    combined.push_str(head);
+    let _ = write!(
+        combined,
+        "\n\n... [truncated {} bytes; call get_event_detail(full=true) to read original] ...\n\n",
+        omitted
     );
+    combined.push_str(tail);
     (combined, true)
 }
 
 /// Strips massive inline base64 data URI blobs so they don't bloat FTS5 indexes.
 pub fn strip_base64_noise(text: &str) -> String {
-    if !text.contains("base64,") && text.len() < 4096 {
-        return text.to_string();
-    }
+    let mut out: Option<String> = None;
+    let mut written = 0usize;
+    let mut cursor = 0usize;
 
-    let mut out = String::with_capacity(text.len().min(32_768));
-    let mut rest = text;
-
-    while let Some(pos) = rest.find("base64,") {
-        let prefix_end = pos + "base64,".len();
-        out.push_str(&rest[..prefix_end]);
-        let after = &rest[prefix_end..];
-        let blob_len = after
+    while let Some(rel_pos) = text[cursor..].find(BASE64_MARKER) {
+        let blob_start = cursor + rel_pos + BASE64_MARKER.len();
+        // Counting only ASCII base64 bytes guarantees `blob_start + blob_len` is a UTF-8 boundary.
+        let blob_len = text[blob_start..]
             .bytes()
             .take_while(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
             })
             .count();
 
-        if blob_len >= 512 {
-            out.push_str(&format!("[base64 omitted: {} bytes]", blob_len));
-            rest = &after[blob_len..];
-        } else {
-            out.push_str(&after[..blob_len]);
-            rest = &after[blob_len..];
+        if blob_len >= MIN_BASE64_BLOB_BYTES {
+            let buf = out.get_or_insert_with(|| {
+                String::with_capacity(text.len().min(MAX_STRIP_INIT_CAPACITY))
+            });
+            buf.push_str(&text[written..blob_start]);
+            let _ = write!(buf, "[base64 omitted: {} bytes]", blob_len);
+            written = blob_start + blob_len;
         }
+        cursor = blob_start + blob_len;
     }
 
-    out.push_str(rest);
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[written..]);
+            buf
+        }
+        None => text.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -143,6 +158,28 @@ mod tests {
         assert!(cleaned.contains("[base64 omitted: 600 bytes]"));
         assert!(cleaned.contains("[base64 omitted: 900 bytes]"));
         assert!(cleaned.ends_with(" end"));
+    }
+
+    #[test]
+    fn strip_base64_handles_large_clean_text_and_utf8_after_blob() {
+        let large_clean = "로그텍스트_".repeat(1000);
+        assert_eq!(strip_base64_noise(&large_clean), large_clean);
+
+        let payload = "Z".repeat(512);
+        let input = format!("앞부분 data:image/png;base64,{}한글뒤부분", payload);
+        assert_eq!(
+            strip_base64_noise(&input),
+            "앞부분 data:image/png;base64,[base64 omitted: 512 bytes]한글뒤부분"
+        );
+    }
+
+    #[test]
+    fn head_tail_handles_tiny_limits_on_multibyte_chars() {
+        for limit in 1..=3 {
+            let (out, truncated) = truncate_head_tail("🚀", limit);
+            assert!(truncated);
+            assert!(out.contains("[truncated 4 bytes;"));
+        }
     }
 }
 

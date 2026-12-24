@@ -11,11 +11,65 @@ use crate::text::{normalize_cross_os_path, normalize_newlines};
 use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const AGENT_NAME: &str = "opencode";
+const OPENCODE_DB_FILENAME: &str = "opencode.db";
+const OPENCODE_BUSY_TIMEOUT_MS: u64 = 2_000;
+const MSG_SEQ_STRIDE: i64 = 1_000;
 const SOURCE_MARKER: &str = "#opencode-message=";
+
+const TABLE_PROJECT: &str = "project";
+const TABLE_SESSION: &str = "session_v2";
+const TABLE_MESSAGE: &str = "session_message";
+const TABLE_PART: &str = "session_part";
+
+const PART_TYPE_TEXT: &str = "text";
+const PART_TYPE_REASONING: &str = "reasoning";
+const PART_TYPE_TOOL: &str = "tool";
+
+const SOURCE_KIND_TEXT: &str = "text";
+const INTERNAL_NOTICE_PREFIX: &str = "New MCP server instructions are available";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Message,
+    Text,
+    Thinking,
+    ToolCall,
+    ToolResult,
+}
+
+impl SourceKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => EventType::Message.as_str(),
+            Self::Text => SOURCE_KIND_TEXT,
+            Self::Thinking => EventType::Thinking.as_str(),
+            Self::ToolCall => EventType::ToolCall.as_str(),
+            Self::ToolResult => EventType::ToolResult.as_str(),
+        }
+    }
+
+    fn parse_exact(s: &str) -> Option<Self> {
+        if s == SOURCE_KIND_TEXT {
+            Some(Self::Text)
+        } else if s == EventType::Message.as_str() {
+            Some(Self::Message)
+        } else if s == EventType::Thinking.as_str() {
+            Some(Self::Thinking)
+        } else if s == EventType::ToolCall.as_str() {
+            Some(Self::ToolCall)
+        } else if s == EventType::ToolResult.as_str() {
+            Some(Self::ToolResult)
+        } else {
+            None
+        }
+    }
+}
 
 pub struct OpenCodeAdapter {
     opencode_home: PathBuf,
@@ -27,14 +81,14 @@ impl OpenCodeAdapter {
     }
 
     pub fn name(&self) -> &'static str {
-        "opencode"
+        AGENT_NAME
     }
 
     fn locate_db(&self) -> Option<PathBuf> {
         if self.opencode_home.is_file() {
             return Some(self.opencode_home.clone());
         }
-        let direct = self.opencode_home.join("opencode.db");
+        let direct = self.opencode_home.join(OPENCODE_DB_FILENAME);
         if direct.is_file() {
             return Some(direct);
         }
@@ -61,16 +115,29 @@ impl OpenCodeAdapter {
                 return Ok(StoreSyncOutcome::default());
             }
         };
-        if !has_table(&conn, "session_v2")? {
+        let tables = inspect_tables(&conn)?;
+        if !tables.has_core_tables() {
             return Ok(StoreSyncOutcome::default());
         }
 
-        let sessions = load_sessions(&conn)?;
+        let sessions = load_sessions(&conn, tables.has_project)?;
         let total = sessions.len();
         let mut outcome = StoreSyncOutcome {
             files_scanned: total,
             ..Default::default()
         };
+        if total == 0 {
+            return Ok(outcome);
+        }
+        if deadline.expired() {
+            outcome.budget_reached = true;
+            outcome.remaining_files = total;
+            return Ok(outcome);
+        }
+
+        // Pre-aggregate message/part stats in 2 GROUP BY queries instead of 2N per-session lookups.
+        let fingerprints = load_session_fingerprints(&conn)?;
+        let db_path_str = db_path.display().to_string();
 
         for (idx, session) in sessions.into_iter().enumerate() {
             if deadline.expired() {
@@ -84,26 +151,29 @@ impl OpenCodeAdapter {
                 continue;
             }
 
-            let (max_updated, msg_count, part_count) =
-                session_fingerprint(&conn, &session.id, session.time_updated)?;
-            let key = cursor_key(&db_path, &session.id);
+            let fp = fingerprints.get(&session.id).copied().unwrap_or_default();
+            let max_updated = session
+                .time_updated
+                .max(fp.msg_updated)
+                .max(fp.part_updated);
+            let key = cursor_key(&db_path_str, &session.id);
             if let Some(cur) = storage.get_cursor(&key)? {
-                if cur.source_agent == self.name()
+                if cur.source_agent == AGENT_NAME
                     && cur.file_mtime_ms == max_updated
-                    && cur.byte_offset == msg_count
-                    && cur.line_number == part_count
+                    && cur.byte_offset == fp.msg_count
+                    && cur.line_number == fp.part_count
                 {
                     continue;
                 }
             }
 
-            let (record, events) = parse_session(&conn, &session, cfg, &db_path)?;
+            let (record, events) = parse_session(&conn, &session, cfg, &db_path_str)?;
             let cursor = CursorRecord {
                 file_path: key,
-                source_agent: self.name().to_string(),
+                source_agent: AGENT_NAME.to_string(),
                 session_id: Some(session.id.clone()),
-                byte_offset: msg_count,
-                line_number: part_count,
+                byte_offset: fp.msg_count,
+                line_number: fp.part_count,
                 file_mtime_ms: max_updated,
                 file_size: 0,
                 head_sha: None,
@@ -118,6 +188,28 @@ impl OpenCodeAdapter {
 
         Ok(outcome)
     }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct TablePresence {
+    has_project: bool,
+    has_session_v2: bool,
+    has_session_message: bool,
+    has_session_part: bool,
+}
+
+impl TablePresence {
+    fn has_core_tables(&self) -> bool {
+        self.has_session_v2 && self.has_session_message && self.has_session_part
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SessionFingerprint {
+    msg_updated: i64,
+    part_updated: i64,
+    msg_count: u64,
+    part_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -152,33 +244,55 @@ fn open_readonly(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_millis(2000))?;
+    conn.busy_timeout(Duration::from_millis(OPENCODE_BUSY_TIMEOUT_MS))?;
     Ok(conn)
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool> {
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            params![table],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(exists.is_some())
+fn inspect_tables(conn: &Connection) -> Result<TablePresence> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name IN (?1, ?2, ?3, ?4)",
+    )?;
+    let rows = stmt.query_map(
+        params![TABLE_PROJECT, TABLE_SESSION, TABLE_MESSAGE, TABLE_PART],
+        |r| r.get::<_, String>(0),
+    )?;
+
+    let mut presence = TablePresence::default();
+    for row in rows {
+        match row?.as_str() {
+            TABLE_PROJECT => presence.has_project = true,
+            TABLE_SESSION => presence.has_session_v2 = true,
+            TABLE_MESSAGE => presence.has_session_message = true,
+            TABLE_PART => presence.has_session_part = true,
+            _ => {}
+        }
+    }
+    Ok(presence)
 }
 
-fn load_sessions(conn: &Connection) -> Result<Vec<SessionMeta>> {
-    let mut stmt = conn.prepare(
+fn load_sessions(conn: &Connection, has_project: bool) -> Result<Vec<SessionMeta>> {
+    let sql = if has_project {
         "SELECT s.id,
                 NULLIF(s.parent_id, ''),
                 COALESCE(NULLIF(s.directory, ''), p.worktree, ''),
                 NULLIF(s.title, ''),
-                s.time_created,
-                s.time_updated
+                COALESCE(s.time_created, 0),
+                COALESCE(s.time_updated, 0)
          FROM session_v2 s
          LEFT JOIN project p ON p.id = s.project_id
-         ORDER BY s.time_updated DESC, s.id ASC",
-    )?;
+         ORDER BY s.time_updated DESC, s.id ASC"
+    } else {
+        "SELECT s.id,
+                NULLIF(s.parent_id, ''),
+                COALESCE(s.directory, ''),
+                NULLIF(s.title, ''),
+                COALESCE(s.time_created, 0),
+                COALESCE(s.time_updated, 0)
+         FROM session_v2 s
+         ORDER BY s.time_updated DESC, s.id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt
         .query_map([], |r| {
             let directory: String = r.get(2)?;
@@ -199,43 +313,93 @@ fn load_sessions(conn: &Connection) -> Result<Vec<SessionMeta>> {
     Ok(rows)
 }
 
-fn session_fingerprint(
-    conn: &Connection,
-    session_id: &str,
-    session_updated: i64,
-) -> Result<(i64, u64, u64)> {
-    let (msg_updated, msg_count): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(MAX(time_updated), 0), COUNT(*)
-         FROM session_message WHERE session_id = ?1",
-        params![session_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+fn load_session_fingerprints(conn: &Connection) -> Result<HashMap<String, SessionFingerprint>> {
+    let mut map: HashMap<String, SessionFingerprint> = HashMap::new();
+
+    let mut msg_stmt = conn.prepare(
+        "SELECT session_id, COALESCE(MAX(time_updated), 0), COUNT(*)
+         FROM session_message
+         GROUP BY session_id",
     )?;
-    let (part_updated, part_count): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(MAX(time_updated), 0), COUNT(*)
-         FROM session_part WHERE session_id = ?1",
-        params![session_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    let msg_rows = msg_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in msg_rows {
+        let (session_id, updated, count) = row?;
+        let entry = map.entry(session_id).or_default();
+        entry.msg_updated = updated;
+        entry.msg_count = count.max(0) as u64;
+    }
+
+    let mut part_stmt = conn.prepare(
+        "SELECT session_id, COALESCE(MAX(time_updated), 0), COUNT(*)
+         FROM session_part
+         GROUP BY session_id",
     )?;
-    let max_updated = session_updated.max(msg_updated).max(part_updated);
-    Ok((
-        max_updated,
-        msg_count.max(0) as u64,
-        part_count.max(0) as u64,
-    ))
+    let part_rows = part_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in part_rows {
+        let (session_id, updated, count) = row?;
+        let entry = map.entry(session_id).or_default();
+        entry.part_updated = updated;
+        entry.part_count = count.max(0) as u64;
+    }
+
+    Ok(map)
 }
 
-fn cursor_key(db_path: &Path, session_id: &str) -> String {
-    format!("opencode://{}#session={}", db_path.display(), session_id)
+fn cursor_key(db_path: &str, session_id: &str) -> String {
+    format!("opencode://{}#session={}", db_path, session_id)
+}
+
+fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') && !text.contains('\0') {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(normalize_newlines(text))
+    }
+}
+
+fn has_non_empty_normalized_text(text: &str) -> bool {
+    text.chars().any(|c| c != '\0' && !c.is_whitespace())
+}
+
+fn json_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn json_path<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().try_fold(value, |curr, key| curr.get(*key))
+}
+
+fn find_first_text_part(parts: &[PartRow]) -> Option<(i64, String)> {
+    parts
+        .iter()
+        .find(|p| p.kind.eq_ignore_ascii_case(PART_TYPE_TEXT))
+        .and_then(|p| {
+            serde_json::from_str::<Value>(&p.data)
+                .ok()
+                .and_then(|pd| extract_text_content(&pd).map(|t| (p.ordinal, t.into_owned())))
+        })
 }
 
 fn parse_session(
     conn: &Connection,
     session: &SessionMeta,
     cfg: &Config,
-    db_path: &Path,
+    db_path: &str,
 ) -> Result<(SessionRecord, Vec<EventInput>)> {
-    let mut msg_stmt = conn.prepare(
-        "SELECT id, type, seq, time_created, time_updated, data
+    let mut msg_stmt = conn.prepare_cached(
+        "SELECT id, type, COALESCE(seq, 0), COALESCE(time_created, 0), COALESCE(time_updated, 0), data
          FROM session_message
          WHERE session_id = ?1
          ORDER BY seq ASC, time_created ASC, id ASC",
@@ -253,27 +417,25 @@ fn parse_session(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let mut part_stmt = conn.prepare(
-        "SELECT message_id, ordinal, type, data
+    let mut part_stmt = conn.prepare_cached(
+        "SELECT message_id, COALESCE(ordinal, 0), type, data
          FROM session_part
          WHERE session_id = ?1
          ORDER BY message_id ASC, ordinal ASC",
     )?;
-    let part_rows = part_stmt
-        .query_map(params![session.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                PartRow {
-                    ordinal: r.get(1)?,
-                    kind: r.get(2)?,
-                    data: r.get(3)?,
-                },
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
     let mut parts_by_message: HashMap<String, Vec<PartRow>> = HashMap::new();
-    for (message_id, part) in part_rows {
+    let part_rows = part_stmt.query_map(params![session.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            PartRow {
+                ordinal: r.get(1)?,
+                kind: r.get(2)?,
+                data: r.get(3)?,
+            },
+        ))
+    })?;
+    for row in part_rows {
+        let (message_id, part) = row?;
         parts_by_message.entry(message_id).or_default().push(part);
     }
 
@@ -296,113 +458,115 @@ fn parse_session(
                 updated_ms = message_ts;
             }
         }
-        if msg.time_updated > updated_ms {
+        if msg.time_updated > 0 && msg.time_updated > updated_ms {
             updated_ms = msg.time_updated;
         }
 
         let Ok(data) = serde_json::from_str::<Value>(&msg.data) else {
             continue;
         };
+        let Ok(msg_role) = msg.msg_type.parse::<Role>() else {
+            continue;
+        };
         let parts = parts_by_message.remove(&msg.id).unwrap_or_default();
-        let msg_type = msg.msg_type.to_ascii_lowercase();
         let timestamp = format_unix_ms(message_ts.max(msg.time_updated));
 
         let mut message_metadata = build_metadata_json(&data);
-        let seq_base = msg.seq.saturating_mul(1000);
+        let seq_base = msg.seq.saturating_mul(MSG_SEQ_STRIDE);
 
-        if msg_type == "user" || msg_type == "system" {
-            let role = if msg_type == "user" {
-                Role::User
-            } else {
-                Role::System
-            };
-            let text_part = parts
-                .iter()
-                .find(|p| p.kind.eq_ignore_ascii_case("text"))
-                .and_then(|p| {
-                    serde_json::from_str::<Value>(&p.data)
-                        .ok()
-                        .and_then(|pd| extract_text_content(&pd).map(|t| (p.ordinal, t)))
-                });
-            let message_text = extract_text_content(&data).map(|t| (-1, t));
-            let chosen = if msg_type == "user" {
-                message_text.or(text_part)
-            } else {
-                text_part.or(message_text)
-            };
-            if let Some((ordinal, raw)) = chosen {
-                let norm = normalize_newlines(&raw);
-                if msg_type == "system" && is_internal_system_notice(&data, &norm) {
-                    continue;
-                }
-                if !norm.trim().is_empty() {
-                    let cleaned = maybe_redact(&norm, cfg.redact_secrets);
-                    if msg_type == "user" && title_fallback.is_none() {
-                        title_fallback = Some(derive_session_title(&cleaned));
+        match msg_role {
+            Role::User | Role::System => {
+                let chosen = if msg_role == Role::User {
+                    extract_text_content(&data)
+                        .map(|t| (-1, t.into_owned()))
+                        .or_else(|| find_first_text_part(&parts))
+                } else {
+                    find_first_text_part(&parts)
+                        .or_else(|| extract_text_content(&data).map(|t| (-1, t.into_owned())))
+                };
+                if let Some((ordinal, raw)) = chosen {
+                    let norm = normalize_newlines_cow(&raw);
+                    if msg_role == Role::System && is_internal_system_notice(&data, &norm) {
+                        continue;
                     }
-                    let (loc_ordinal, loc_kind, id_suffix, seq) = if ordinal < 0 {
-                        (-1, "message", "msg".to_string(), seq_base)
-                    } else {
-                        (
-                            ordinal,
-                            "text",
-                            format!("txt:{}", ordinal),
-                            seq_base.saturating_add(ordinal.saturating_mul(2)),
-                        )
-                    };
-                    events.push(EventInput {
-                        session_id: session.id.clone(),
-                        external_id: format!("opencode:{}:{}:{}", session.id, msg.id, id_suffix),
-                        seq,
-                        timestamp: timestamp.clone(),
-                        role,
-                        event_type: EventType::Message,
-                        tool_name: None,
-                        content_size: cleaned.len() as i64,
-                        content: cleaned,
-                        truncated: false,
-                        source_file: Some(source_location(db_path, &msg.id, loc_ordinal, loc_kind)),
-                        source_line: Some(loc_ordinal),
-                        source_byte_offset: None,
-                        metadata_json: message_metadata.take(),
-                    });
+                    if !norm.trim().is_empty() {
+                        let cleaned = maybe_redact(&norm, cfg.redact_secrets);
+                        if msg_role == Role::User && title_fallback.is_none() {
+                            title_fallback = Some(derive_session_title(&cleaned));
+                        }
+                        let (loc_ordinal, loc_kind, external_id, seq) = if ordinal < 0 {
+                            (
+                                -1,
+                                SourceKind::Message,
+                                format!("{AGENT_NAME}:{}:{}:msg", session.id, msg.id),
+                                seq_base,
+                            )
+                        } else {
+                            (
+                                ordinal,
+                                SourceKind::Text,
+                                format!("{AGENT_NAME}:{}:{}:txt:{}", session.id, msg.id, ordinal),
+                                seq_base.saturating_add(ordinal.saturating_mul(2)),
+                            )
+                        };
+                        events.push(EventInput {
+                            session_id: session.id.clone(),
+                            external_id,
+                            seq,
+                            timestamp: timestamp.clone(),
+                            role: msg_role,
+                            event_type: EventType::Message,
+                            tool_name: None,
+                            content_size: cleaned.len() as i64,
+                            content: cleaned,
+                            truncated: false,
+                            source_file: Some(source_location(
+                                db_path,
+                                &msg.id,
+                                loc_ordinal,
+                                loc_kind,
+                            )),
+                            source_line: Some(loc_ordinal),
+                            source_byte_offset: None,
+                            metadata_json: message_metadata.take(),
+                        });
+                    }
                 }
+                continue;
             }
-            continue;
+            Role::Tool => continue,
+            Role::Assistant => {}
         }
 
-        if msg_type != "assistant" {
-            continue;
-        }
+        let has_text_parts = parts
+            .iter()
+            .any(|p| p.kind.eq_ignore_ascii_case(PART_TYPE_TEXT));
+        let parsed_parts: Vec<(PartRow, Value)> = parts
+            .into_iter()
+            .filter_map(|p| {
+                let pd = serde_json::from_str::<Value>(&p.data).ok()?;
+                Some((p, pd))
+            })
+            .collect();
 
-        let has_text_parts = parts.iter().any(|p| p.kind.eq_ignore_ascii_case("text"));
-        let has_kept_non_reasoning = parts.iter().any(|p| {
-            let Ok(pd) = serde_json::from_str::<Value>(&p.data) else {
-                return false;
-            };
-            if p.kind.eq_ignore_ascii_case("text") {
-                extract_text_content(&pd)
-                    .is_some_and(|raw| !normalize_newlines(&raw).trim().is_empty())
-            } else if p.kind.eq_ignore_ascii_case("tool") {
-                let name = pd.get("name").and_then(Value::as_str).unwrap_or("");
-                let input = pd
-                    .get("state")
-                    .and_then(|s| s.get("input"))
-                    .unwrap_or(&Value::Null);
+        let has_kept_non_reasoning = parsed_parts.iter().any(|(p, pd)| {
+            if p.kind.eq_ignore_ascii_case(PART_TYPE_TEXT) {
+                extract_text_content(pd).is_some_and(|raw| has_non_empty_normalized_text(&raw))
+            } else if p.kind.eq_ignore_ascii_case(PART_TYPE_TOOL) {
+                let name = json_str(pd, "name").unwrap_or("");
+                let input = json_path(pd, &["state", "input"]).unwrap_or(&Value::Null);
                 !name.trim().is_empty() && !is_self_memory_tool(name, input)
             } else {
                 false
             }
         });
-        for part in &parts {
-            let Ok(pd) = serde_json::from_str::<Value>(&part.data) else {
-                continue;
-            };
-            if part.kind.eq_ignore_ascii_case("reasoning") {
-                let Some(raw) = extract_text_content(&pd) else {
+
+        for (part, pd) in &parsed_parts {
+            if part.kind.eq_ignore_ascii_case(PART_TYPE_REASONING) {
+                let Some(raw) = extract_text_content(pd) else {
                     continue;
                 };
-                let norm = normalize_newlines(&raw);
+                let norm = normalize_newlines_cow(&raw);
                 if norm.trim().is_empty() {
                     continue;
                 }
@@ -417,7 +581,7 @@ fn parse_session(
                 events.push(EventInput {
                     session_id: session.id.clone(),
                     external_id: format!(
-                        "opencode:{}:{}:thinking:{}",
+                        "{AGENT_NAME}:{}:{}:thinking:{}",
                         session.id, msg.id, part.ordinal
                     ),
                     seq,
@@ -428,18 +592,23 @@ fn parse_session(
                     content_size: cleaned.len() as i64,
                     content: cleaned,
                     truncated: false,
-                    source_file: Some(source_location(db_path, &msg.id, part.ordinal, "thinking")),
+                    source_file: Some(source_location(
+                        db_path,
+                        &msg.id,
+                        part.ordinal,
+                        SourceKind::Thinking,
+                    )),
                     source_line: Some(part.ordinal),
                     source_byte_offset: None,
                     metadata_json: thinking_metadata,
                 });
                 continue;
             }
-            if part.kind.eq_ignore_ascii_case("text") {
-                let Some(raw) = extract_text_content(&pd) else {
+            if part.kind.eq_ignore_ascii_case(PART_TYPE_TEXT) {
+                let Some(raw) = extract_text_content(pd) else {
                     continue;
                 };
-                let norm = normalize_newlines(&raw);
+                let norm = normalize_newlines_cow(&raw);
                 if norm.trim().is_empty() {
                     continue;
                 }
@@ -447,7 +616,10 @@ fn parse_session(
                 let seq = seq_base.saturating_add(part.ordinal.saturating_mul(2));
                 events.push(EventInput {
                     session_id: session.id.clone(),
-                    external_id: format!("opencode:{}:{}:txt:{}", session.id, msg.id, part.ordinal),
+                    external_id: format!(
+                        "{AGENT_NAME}:{}:{}:txt:{}",
+                        session.id, msg.id, part.ordinal
+                    ),
                     seq,
                     timestamp: timestamp.clone(),
                     role: Role::Assistant,
@@ -456,50 +628,60 @@ fn parse_session(
                     content_size: cleaned.len() as i64,
                     content: cleaned,
                     truncated: false,
-                    source_file: Some(source_location(db_path, &msg.id, part.ordinal, "text")),
+                    source_file: Some(source_location(
+                        db_path,
+                        &msg.id,
+                        part.ordinal,
+                        SourceKind::Text,
+                    )),
                     source_line: Some(part.ordinal),
                     source_byte_offset: None,
                     metadata_json: message_metadata.take(),
                 });
                 continue;
             }
-            if !part.kind.eq_ignore_ascii_case("tool") {
+            if !part.kind.eq_ignore_ascii_case(PART_TYPE_TOOL) {
                 continue;
             }
 
-            let name = pd
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let state = pd.get("state").cloned().unwrap_or(Value::Null);
-            let input = state.get("input").cloned().unwrap_or(Value::Null);
-            if name.trim().is_empty() || is_self_memory_tool(&name, &input) {
+            let name = json_str(pd, "name").unwrap_or("");
+            let state = pd.get("state").unwrap_or(&Value::Null);
+            let input = state.get("input").unwrap_or(&Value::Null);
+            if name.trim().is_empty() || is_self_memory_tool(name, input) {
                 continue;
             }
-            let raw_call = normalize_newlines(&format_tool_call(&name, &input));
+            let formatted_call = format_tool_call(name, input);
+            let raw_call = normalize_newlines_cow(&formatted_call);
             let cleaned_call = maybe_redact(&raw_call, cfg.redact_secrets);
             let seq = seq_base.saturating_add(part.ordinal.saturating_mul(2));
 
             events.push(EventInput {
                 session_id: session.id.clone(),
-                external_id: format!("opencode:{}:{}:tc:{}", session.id, msg.id, part.ordinal),
+                external_id: format!(
+                    "{AGENT_NAME}:{}:{}:tc:{}",
+                    session.id, msg.id, part.ordinal
+                ),
                 seq,
                 timestamp: timestamp.clone(),
                 role: Role::Assistant,
                 event_type: EventType::ToolCall,
-                tool_name: Some(name.clone()),
+                tool_name: Some(name.to_string()),
                 content_size: cleaned_call.len() as i64,
                 content: cleaned_call,
                 truncated: false,
-                source_file: Some(source_location(db_path, &msg.id, part.ordinal, "tool_call")),
+                source_file: Some(source_location(
+                    db_path,
+                    &msg.id,
+                    part.ordinal,
+                    SourceKind::ToolCall,
+                )),
                 source_line: Some(part.ordinal),
                 source_byte_offset: None,
                 metadata_json: message_metadata.take(),
             });
 
-            if let Some(raw_result) = extract_tool_result(&state) {
-                let norm = normalize_newlines(&raw_result);
+            if let Some(raw_result) = extract_tool_result(state) {
+                let norm = normalize_newlines_cow(&raw_result);
                 let no_b64 = strip_base64_noise(&norm);
                 if no_b64.trim().is_empty() || is_self_memory_result(&no_b64) {
                     continue;
@@ -510,7 +692,10 @@ fn parse_session(
                     truncate_head_tail(&redacted, cfg.max_tool_result_bytes);
                 events.push(EventInput {
                     session_id: session.id.clone(),
-                    external_id: format!("opencode:{}:{}:res:{}", session.id, msg.id, part.ordinal),
+                    external_id: format!(
+                        "{AGENT_NAME}:{}:{}:res:{}",
+                        session.id, msg.id, part.ordinal
+                    ),
                     seq: seq.saturating_add(1),
                     timestamp: timestamp.clone(),
                     role: Role::Tool,
@@ -523,7 +708,7 @@ fn parse_session(
                         db_path,
                         &msg.id,
                         part.ordinal,
-                        "tool_result",
+                        SourceKind::ToolResult,
                     )),
                     source_line: Some(part.ordinal),
                     source_byte_offset: None,
@@ -534,12 +719,12 @@ fn parse_session(
 
         if !has_text_parts {
             if let Some(raw) = extract_text_content(&data) {
-                let norm = normalize_newlines(&raw);
+                let norm = normalize_newlines_cow(&raw);
                 if !norm.trim().is_empty() {
                     let cleaned = maybe_redact(&norm, cfg.redact_secrets);
                     events.push(EventInput {
                         session_id: session.id.clone(),
-                        external_id: format!("opencode:{}:{}:msg", session.id, msg.id),
+                        external_id: format!("{AGENT_NAME}:{}:{}:msg", session.id, msg.id),
                         seq: seq_base,
                         timestamp: timestamp.clone(),
                         role: Role::Assistant,
@@ -548,7 +733,12 @@ fn parse_session(
                         content_size: cleaned.len() as i64,
                         content: cleaned,
                         truncated: false,
-                        source_file: Some(source_location(db_path, &msg.id, -1, "message")),
+                        source_file: Some(source_location(
+                            db_path,
+                            &msg.id,
+                            -1,
+                            SourceKind::Message,
+                        )),
                         source_line: Some(-1),
                         source_byte_offset: None,
                         metadata_json: message_metadata.take(),
@@ -556,13 +746,6 @@ fn parse_session(
                 }
             }
         }
-    }
-
-    if started_ms <= 0 {
-        started_ms = session.time_created;
-    }
-    if updated_ms <= 0 {
-        updated_ms = session.time_updated;
     }
 
     let title = session
@@ -585,7 +768,7 @@ fn parse_session(
 
     let record = SessionRecord {
         session_id: session.id.clone(),
-        source_agent: "opencode".to_string(),
+        source_agent: AGENT_NAME.to_string(),
         session_kind,
         parent_session_id: parent_id,
         project_path,
@@ -597,32 +780,29 @@ fn parse_session(
     Ok((record, events))
 }
 
-fn extract_text_content(data: &Value) -> Option<String> {
-    if let Some(text) = data.get("text").and_then(Value::as_str) {
+fn extract_text_content(data: &Value) -> Option<Cow<'_, str>> {
+    if let Some(text) = json_str(data, "text") {
         if !text.trim().is_empty() {
-            return Some(text.to_string());
+            return Some(Cow::Borrowed(text));
         }
     }
-    if let Some(content) = data.get("content") {
-        return extract_content_value(content);
-    }
-    None
+    data.get("content").and_then(extract_content_value)
 }
 
-fn extract_content_value(value: &Value) -> Option<String> {
+fn extract_content_value(value: &Value) -> Option<Cow<'_, str>> {
     match value {
-        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::String(s) if !s.trim().is_empty() => Some(Cow::Borrowed(s.as_str())),
         Value::Array(items) => {
-            let mut out = Vec::new();
+            let mut out: Vec<&str> = Vec::new();
             for item in items {
                 match item {
-                    Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+                    Value::String(s) if !s.trim().is_empty() => out.push(s.as_str()),
                     Value::Object(obj) => {
                         let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                        if ty.eq_ignore_ascii_case("text") || ty.is_empty() {
+                        if ty.eq_ignore_ascii_case(PART_TYPE_TEXT) || ty.is_empty() {
                             if let Some(s) = obj.get("text").and_then(Value::as_str) {
                                 if !s.trim().is_empty() {
-                                    out.push(s.to_string());
+                                    out.push(s);
                                 }
                             }
                         }
@@ -630,26 +810,26 @@ fn extract_content_value(value: &Value) -> Option<String> {
                     _ => {}
                 }
             }
-            if out.is_empty() {
-                None
-            } else {
-                Some(out.join("\n"))
+            match out.as_slice() {
+                [] => None,
+                [single] => Some(Cow::Borrowed(single)),
+                many => Some(Cow::Owned(many.join("\n"))),
             }
         }
         _ => None,
     }
 }
 
-fn extract_tool_result(state: &Value) -> Option<String> {
+fn extract_tool_result(state: &Value) -> Option<Cow<'_, str>> {
     if let Some(content) = state.get("content") {
         if let Some(text) = extract_content_value(content) {
             return Some(text);
         }
     }
     for key in ["output", "error"] {
-        if let Some(text) = state.get(key).and_then(Value::as_str) {
+        if let Some(text) = json_str(state, key) {
             if !text.trim().is_empty() {
-                return Some(text.to_string());
+                return Some(Cow::Borrowed(text));
             }
         }
     }
@@ -664,7 +844,7 @@ fn format_tool_call(name: &str, input: &Value) -> String {
 fn extract_model(data: &Value) -> Option<String> {
     let model = data
         .get("model")
-        .or_else(|| data.get("metadata").and_then(|m| m.get("model")))?;
+        .or_else(|| json_path(data, &["metadata", "model"]))?;
     if let Some(s) = model.as_str() {
         let trimmed = s.trim();
         return if trimmed.is_empty() {
@@ -696,16 +876,14 @@ fn build_metadata_json(data: &Value) -> Option<String> {
     if let Some(model) = extract_model(data) {
         map.insert("model".into(), json!(model));
     }
-    if let Some(agent) = data.get("agent").and_then(Value::as_str).or_else(|| {
-        data.get("metadata")
-            .and_then(|m| m.get("agent"))
-            .and_then(Value::as_str)
-    }) {
+    if let Some(agent) = json_str(data, "agent")
+        .or_else(|| json_path(data, &["metadata", "agent"]).and_then(Value::as_str))
+    {
         if !agent.trim().is_empty() {
             map.insert("agent".into(), json!(agent));
         }
     }
-    if let Some(finish) = data.get("finish").and_then(Value::as_str) {
+    if let Some(finish) = json_str(data, "finish") {
         if !finish.trim().is_empty() {
             map.insert("status".into(), json!(finish));
         }
@@ -740,9 +918,7 @@ fn build_metadata_json(data: &Value) -> Option<String> {
 }
 
 fn is_internal_system_notice(data: &Value, norm_text: &str) -> bool {
-    if data
-        .get("metadata")
-        .and_then(|m| m.get("notice"))
+    if json_path(data, &["metadata", "notice"])
         .and_then(Value::as_str)
         .is_some_and(|n| n.eq_ignore_ascii_case("instructions"))
     {
@@ -750,16 +926,16 @@ fn is_internal_system_notice(data: &Value, norm_text: &str) -> bool {
     }
     norm_text
         .trim_start()
-        .starts_with("New MCP server instructions are available")
+        .starts_with(INTERNAL_NOTICE_PREFIX)
 }
 
-fn source_location(db_path: &Path, message_id: &str, ordinal: i64, kind: &str) -> String {
+fn source_location(db_path: &str, message_id: &str, ordinal: i64, kind: SourceKind) -> String {
     format!(
-        "{}#opencode-message={}&ordinal={}&kind={}",
-        db_path.display(),
+        "{}{SOURCE_MARKER}{}&ordinal={}&kind={}",
+        db_path,
         message_id,
         ordinal,
-        kind
+        kind.as_str()
     )
 }
 
@@ -772,13 +948,16 @@ pub fn read_raw_content_at_source(source_file: &str, redact: bool) -> Option<Str
     let (db_str, tail) = source_file.rsplit_once(SOURCE_MARKER)?;
     let mut segments = tail.split('&');
     let message_id = segments.next()?;
+    if message_id.is_empty() {
+        return None;
+    }
     let mut ordinal: i64 = -1;
-    let mut kind = "message";
+    let mut kind = SourceKind::Message;
     for segment in segments {
         if let Some(v) = segment.strip_prefix("ordinal=") {
             ordinal = v.parse().ok()?;
         } else if let Some(v) = segment.strip_prefix("kind=") {
-            kind = v;
+            kind = SourceKind::parse_exact(v)?;
         }
     }
     let db_path = Path::new(db_str);
@@ -787,7 +966,7 @@ pub fn read_raw_content_at_source(source_file: &str, redact: bool) -> Option<Str
     }
     let conn = open_readonly(db_path).ok()?;
     let raw = match kind {
-        "message" => {
+        SourceKind::Message => {
             let data: Option<String> = conn
                 .query_row(
                     "SELECT data FROM session_message WHERE id = ?1",
@@ -798,9 +977,9 @@ pub fn read_raw_content_at_source(source_file: &str, redact: bool) -> Option<Str
                 .ok()
                 .flatten();
             let value: Value = serde_json::from_str(&data?).ok()?;
-            extract_text_content(&value)?
+            extract_text_content(&value)?.into_owned()
         }
-        "text" | "thinking" | "tool_call" | "tool_result" => {
+        SourceKind::Text | SourceKind::Thinking | SourceKind::ToolCall | SourceKind::ToolResult => {
             let data: Option<String> = conn
                 .query_row(
                     "SELECT data FROM session_part
@@ -813,26 +992,23 @@ pub fn read_raw_content_at_source(source_file: &str, redact: bool) -> Option<Str
                 .flatten();
             let value: Value = serde_json::from_str(&data?).ok()?;
             match kind {
-                "text" | "thinking" => extract_text_content(&value)?,
-                "tool_call" => {
-                    let name = value.get("name").and_then(Value::as_str)?;
-                    let input = value
-                        .get("state")
-                        .and_then(|s| s.get("input"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    format_tool_call(name, &input)
+                SourceKind::Text | SourceKind::Thinking => {
+                    extract_text_content(&value)?.into_owned()
                 }
-                "tool_result" => {
+                SourceKind::ToolCall => {
+                    let name = json_str(&value, "name")?;
+                    let input = json_path(&value, &["state", "input"]).unwrap_or(&Value::Null);
+                    format_tool_call(name, input)
+                }
+                SourceKind::ToolResult => {
                     let state = value.get("state")?;
-                    extract_tool_result(state)?
+                    extract_tool_result(state)?.into_owned()
                 }
-                _ => return None,
+                SourceKind::Message => unreachable!(),
             }
         }
-        _ => return None,
     };
-    let norm = normalize_newlines(&raw);
+    let norm = normalize_newlines_cow(&raw);
     let no_b64 = strip_base64_noise(&norm);
     if no_b64.trim().is_empty() {
         return None;
@@ -857,7 +1033,7 @@ fn format_unix_ms(ms: i64) -> String {
 
 fn civil_from_days(day_index: i64) -> (i64, u32, u32) {
     let z = day_index + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe + era * 400;
@@ -872,12 +1048,14 @@ fn civil_from_days(day_index: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn formats_epoch_milliseconds_as_utc_rfc3339() {
         assert_eq!(format_unix_ms(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_ms(1_000), "1970-01-01T00:00:01Z");
         assert_eq!(format_unix_ms(1_700_000_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_unix_ms(-1_000), "1969-12-31T23:59:59Z");
     }
 
     #[test]
@@ -943,8 +1121,80 @@ mod tests {
 
     #[test]
     fn source_location_round_trip_marker() {
-        let src = source_location(Path::new("/tmp/opencode.db"), "msg_abc", 2, "tool_result");
+        let src = source_location(
+            "/tmp/opencode.db",
+            "msg_abc",
+            2,
+            SourceKind::ToolResult,
+        );
         assert!(is_opencode_source(&src));
         assert!(src.starts_with("/tmp/opencode.db#opencode-message=msg_abc"));
+        assert!(src.ends_with("&ordinal=2&kind=tool_result"));
+    }
+
+    #[test]
+    fn handles_missing_core_or_optional_project_tables_gracefully() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join(OPENCODE_DB_FILENAME);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                project_id TEXT,
+                directory TEXT,
+                title TEXT,
+                time_created INTEGER,
+                time_updated INTEGER
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let adapter = OpenCodeAdapter::new(tmp.path().to_path_buf());
+        let mut storage = Storage::open_in_memory().unwrap();
+        let cfg = Config::for_test(PathBuf::from(":memory:"), tmp.path().to_path_buf());
+        let deadline = SyncDeadline {
+            started: Instant::now(),
+            budget: None,
+        };
+
+        // Missing session_message / session_part must be a clean no-op instead of erroring.
+        let outcome = adapter.sync_store(&mut storage, &cfg, &deadline).unwrap();
+        assert_eq!(outcome.files_scanned, 0);
+        assert_eq!(outcome.files_synced, 0);
+
+        // Adding session_message & session_part WITHOUT project table must still sync cleanly.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                type TEXT,
+                seq INTEGER,
+                time_created INTEGER,
+                time_updated INTEGER,
+                data TEXT
+            );
+            CREATE TABLE session_part (
+                message_id TEXT,
+                session_id TEXT,
+                ordinal INTEGER,
+                type TEXT,
+                time_updated INTEGER,
+                data TEXT
+            );
+            INSERT INTO session_v2 VALUES ('s1', NULL, NULL, '/repo/no-project', 'No Project Table', 1700000000000, 1700000001000);
+            INSERT INTO session_message VALUES ('m1', 's1', 'user', 0, 1700000000000, 1700000000000, '{"text":"hello without project"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let outcome2 = adapter.sync_store(&mut storage, &cfg, &deadline).unwrap();
+        assert_eq!(outcome2.files_scanned, 1);
+        assert_eq!(outcome2.files_synced, 1);
+        assert_eq!(outcome2.events_inserted, 1);
     }
 }

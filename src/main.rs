@@ -14,6 +14,11 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
+// Persisted into usage_log.caller_agent; usage/report aggregations group by this value.
+const CLI_CALLER_AGENT: &str = "cli";
+const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+const SEPARATOR_WIDTH: usize = 72;
+
 #[derive(Parser)]
 #[command(
     name = "agent-memory",
@@ -329,7 +334,7 @@ fn cmd_sync(cfg: &Config, json: bool, budget_ms: Option<u64>, force: bool) -> Re
 
 fn cmd_search(cfg: &Config, json: bool, args: SearchArgs) -> Result<()> {
     let mut storage = Storage::open(&cfg.db_path)?;
-    let mut service = MemoryService::new(&mut storage, cfg, "cli");
+    let mut service = MemoryService::new(&mut storage, cfg, CLI_CALLER_AGENT);
     if !args.no_sync {
         let _ = service.lazy_sync()?;
     }
@@ -400,7 +405,7 @@ fn cmd_search(cfg: &Config, json: bool, args: SearchArgs) -> Result<()> {
 
 fn cmd_context(cfg: &Config, json: bool, args: ContextArgs) -> Result<()> {
     let mut storage = Storage::open(&cfg.db_path)?;
-    let service = MemoryService::new(&mut storage, cfg, "cli");
+    let service = MemoryService::new(&mut storage, cfg, CLI_CALLER_AGENT);
     let ctx = service.session_context(
         CLI_TOOL_CONTEXT,
         ContextRequest {
@@ -420,7 +425,7 @@ fn cmd_context(cfg: &Config, json: bool, args: ContextArgs) -> Result<()> {
         ctx.session.source_agent,
         ctx.session.title.as_deref().unwrap_or("(untitled)")
     );
-    println!("{}", "-".repeat(72));
+    println!("{}", "-".repeat(SEPARATOR_WIDTH));
     for ev in ctx.events {
         let marker = if ev.is_anchor { ">>> " } else { "    " };
         println!(
@@ -434,7 +439,7 @@ fn cmd_context(cfg: &Config, json: bool, args: ContextArgs) -> Result<()> {
 
 fn cmd_detail(cfg: &Config, json: bool, args: DetailArgs) -> Result<()> {
     let mut storage = Storage::open(&cfg.db_path)?;
-    let service = MemoryService::new(&mut storage, cfg, "cli");
+    let service = MemoryService::new(&mut storage, cfg, CLI_CALLER_AGENT);
     let detail = service.event_detail(
         CLI_TOOL_DETAIL,
         DetailRequest {
@@ -465,14 +470,14 @@ fn cmd_detail(cfg: &Config, json: bool, args: DetailArgs) -> Result<()> {
         detail.total_chars,
         src_tag
     );
-    println!("{}", "-".repeat(72));
+    println!("{}", "-".repeat(SEPARATOR_WIDTH));
     println!("{}", detail.content);
     Ok(())
 }
 
 fn cmd_sessions(cfg: &Config, json: bool, args: SessionsArgs) -> Result<()> {
     let mut storage = Storage::open(&cfg.db_path)?;
-    let mut service = MemoryService::new(&mut storage, cfg, "cli");
+    let mut service = MemoryService::new(&mut storage, cfg, CLI_CALLER_AGENT);
     if !args.no_sync {
         let _ = service.lazy_sync()?;
     }
@@ -521,7 +526,7 @@ fn cmd_sessions(cfg: &Config, json: bool, args: SessionsArgs) -> Result<()> {
 
 fn cmd_sql(cfg: &Config, json: bool, args: SqlArgs) -> Result<()> {
     let mut storage = Storage::open(&cfg.db_path)?;
-    let mut service = MemoryService::new(&mut storage, cfg, "cli");
+    let mut service = MemoryService::new(&mut storage, cfg, CLI_CALLER_AGENT);
     if !args.no_sync {
         let _ = service.lazy_sync()?;
     }
@@ -570,7 +575,7 @@ fn cmd_stats(cfg: &Config, json: bool) -> Result<()> {
     println!("DB Path  : {}", stats.db_path);
     println!(
         "DB Size  : {:.2} MB ({} bytes)",
-        stats.db_size_bytes as f64 / (1024.0 * 1024.0),
+        stats.db_size_bytes as f64 / BYTES_PER_MIB,
         stats.db_size_bytes
     );
     println!(
@@ -690,9 +695,9 @@ fn cmd_compact(cfg: &Config, json: bool) -> Result<()> {
         println!(
             "Compacted {}: {:.2} MB -> {:.2} MB (saved {:.2} MB)",
             cfg.db_path.display(),
-            before_bytes as f64 / (1024.0 * 1024.0),
-            after_bytes as f64 / (1024.0 * 1024.0),
-            before_bytes.saturating_sub(after_bytes) as f64 / (1024.0 * 1024.0)
+            before_bytes as f64 / BYTES_PER_MIB,
+            after_bytes as f64 / BYTES_PER_MIB,
+            before_bytes.saturating_sub(after_bytes) as f64 / BYTES_PER_MIB
         );
     }
     Ok(())

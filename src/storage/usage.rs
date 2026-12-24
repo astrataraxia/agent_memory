@@ -1,35 +1,51 @@
 use crate::domain::{
-    AgentUsageCount, SearchResult, ToolUsageCount, UsageCandidateFeature, UsageSummary,
-    CLI_TOOL_SEARCH, TOOL_SEARCH_MEMORY,
+    AgentUsageCount, SearchResult, ToolUsageCount, UsageSummary, CLI_TOOL_SEARCH,
+    TOOL_SEARCH_MEMORY,
 };
 use crate::storage::Storage;
 use anyhow::{anyhow, Result};
 use rusqlite::{params, types::Value};
-use std::collections::{HashMap, HashSet};
+use serde::Deserialize;
+use std::collections::HashSet;
 
 const MAX_LOGGED_CANDIDATES: usize = 50;
+const SECONDS_PER_MINUTE: i64 = 60;
+const SECONDS_PER_HOUR: i64 = 3_600;
+const SECONDS_PER_DAY: i64 = 86_400;
+const LINEAR_SCAN_THRESHOLD: usize = 8;
+
+#[derive(Deserialize)]
+struct CandidateEventId {
+    event_id: i64,
+}
+
+#[derive(Deserialize)]
+struct CandidateRank {
+    event_id: i64,
+    rank: usize,
+}
 
 /// Parses a relative time window such as `"7d"`, `"24h"`, `"30m"`, `"7"`, or `"all"`.
 /// Returns `Ok(None)` for `"all"`, or `Ok(Some(seconds))` for bounded windows.
 pub fn parse_since_seconds(spec: &str) -> Result<Option<i64>> {
-    let trimmed = spec.trim().to_ascii_lowercase();
+    let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err(anyhow!(
             "--since cannot be empty (use e.g. 7d, 24h, 30m, or all)"
         ));
     }
-    if trimmed == "all" {
+    if trimmed.eq_ignore_ascii_case("all") {
         return Ok(None);
     }
 
-    let (num_part, multiplier) = if let Some(n) = trimmed.strip_suffix('d') {
-        (n, 86_400_i64)
-    } else if let Some(n) = trimmed.strip_suffix('h') {
-        (n, 3_600_i64)
-    } else if let Some(n) = trimmed.strip_suffix('m') {
-        (n, 60_i64)
+    let (num_part, multiplier) = if let Some(n) = trimmed.strip_suffix(['d', 'D']) {
+        (n, SECONDS_PER_DAY)
+    } else if let Some(n) = trimmed.strip_suffix(['h', 'H']) {
+        (n, SECONDS_PER_HOUR)
+    } else if let Some(n) = trimmed.strip_suffix(['m', 'M']) {
+        (n, SECONDS_PER_MINUTE)
     } else {
-        (trimmed.as_str(), 86_400_i64)
+        (trimmed, SECONDS_PER_DAY)
     };
 
     let value: i64 = num_part.parse().map_err(|_| {
@@ -56,13 +72,34 @@ pub(crate) fn since_where_clause(
 ) -> (String, Option<Value>) {
     match since_secs {
         Some(secs) => (
+            // COALESCE guards against SQLite strftime returning NULL for cutoffs before 4713 BC.
             format!(
-                "{} {} >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?{})",
+                "{} {} >= COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?{}), '')",
                 leading_keyword, column, param_idx
             ),
             Some(Value::Text(format!("-{} seconds", secs))),
         ),
         None => (String::new(), None),
+    }
+}
+
+fn min_matching_rank(cands: &[CandidateRank], targets: &[i64]) -> Option<usize> {
+    if targets.is_empty() || cands.is_empty() {
+        return None;
+    }
+    if targets.len() <= LINEAR_SCAN_THRESHOLD {
+        cands
+            .iter()
+            .filter(|c| targets.contains(&c.event_id))
+            .map(|c| c.rank)
+            .min()
+    } else {
+        let target_set: HashSet<i64> = targets.iter().copied().collect();
+        cands
+            .iter()
+            .filter(|c| target_set.contains(&c.event_id))
+            .map(|c| c.rank)
+            .min()
     }
 }
 
@@ -81,7 +118,7 @@ impl Storage {
             &result.candidates[..result.candidates.len().min(MAX_LOGGED_CANDIDATES)],
         )?;
         let latency_i64 = i64::try_from(latency_ms).unwrap_or(i64::MAX);
-        let result_count = result.hits.len() as i64;
+        let result_count = i64::try_from(result.hits.len()).unwrap_or(i64::MAX);
 
         self.conn().execute(
             "INSERT INTO usage_log (
@@ -115,14 +152,14 @@ impl Storage {
         result_count: usize,
         latency_ms: u64,
     ) -> Result<i64> {
-        let target_set: HashSet<i64> = target_event_ids.iter().copied().collect();
-        let linked_search_id = if target_set.is_empty() {
+        let linked_search_id = if target_event_ids.is_empty() {
             None
         } else {
-            self.find_recent_matching_search(&target_set)?
+            self.find_recent_matching_search(target_event_ids)?
         };
 
         let target_json = serde_json::to_string(target_event_ids)?;
+        let result_count_i64 = i64::try_from(result_count).unwrap_or(i64::MAX);
         let latency_i64 = i64::try_from(latency_ms).unwrap_or(i64::MAX);
 
         self.conn().execute(
@@ -136,7 +173,7 @@ impl Storage {
             params![
                 caller_agent,
                 tool_name,
-                result_count as i64,
+                result_count_i64,
                 latency_i64,
                 target_json,
                 linked_search_id
@@ -146,7 +183,6 @@ impl Storage {
         Ok(self.conn().last_insert_rowid())
     }
 
-    /// Records a non-search, non-followup tool call (e.g. `list_recent_sessions`).
     pub fn record_other_usage(
         &self,
         caller_agent: &str,
@@ -154,6 +190,7 @@ impl Storage {
         result_count: usize,
         latency_ms: u64,
     ) -> Result<i64> {
+        let result_count_i64 = i64::try_from(result_count).unwrap_or(i64::MAX);
         let latency_i64 = i64::try_from(latency_ms).unwrap_or(i64::MAX);
         self.conn().execute(
             "INSERT INTO usage_log (
@@ -162,29 +199,39 @@ impl Storage {
                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                 ?1, ?2, ?3, ?4
              )",
-            params![caller_agent, tool_name, result_count as i64, latency_i64],
+            params![caller_agent, tool_name, result_count_i64, latency_i64],
         )?;
         Ok(self.conn().last_insert_rowid())
     }
 
-    fn find_recent_matching_search(&self, target_ids: &HashSet<i64>) -> Result<Option<i64>> {
-        let mut stmt = self.conn().prepare(&format!(
+    fn find_recent_matching_search(&self, target_ids: &[i64]) -> Result<Option<i64>> {
+        let mut stmt = self.conn().prepare(
             "SELECT id, candidates_json
              FROM usage_log
-             WHERE tool_name IN ('{}', '{}')
+             WHERE tool_name IN (?1, ?2)
                AND ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes')
                AND candidates_json IS NOT NULL
+               AND candidates_json != '[]'
              ORDER BY id DESC
              LIMIT 20",
-            TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH
-        ))?;
+        )?;
 
-        let mut rows = stmt.query([])?;
+        let target_set: Option<HashSet<i64>> = if target_ids.len() > LINEAR_SCAN_THRESHOLD {
+            Some(target_ids.iter().copied().collect())
+        } else {
+            None
+        };
+
+        let mut rows = stmt.query(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH])?;
         while let Some(row) = rows.next()? {
             let search_id: i64 = row.get(0)?;
             let raw_json: String = row.get(1)?;
-            if let Ok(cands) = serde_json::from_str::<Vec<UsageCandidateFeature>>(&raw_json) {
-                if cands.iter().any(|c| target_ids.contains(&c.event_id)) {
+            if let Ok(cands) = serde_json::from_str::<Vec<CandidateEventId>>(&raw_json) {
+                let matched = match &target_set {
+                    Some(set) => cands.iter().any(|c| set.contains(&c.event_id)),
+                    None => cands.iter().any(|c| target_ids.contains(&c.event_id)),
+                };
+                if matched {
                     return Ok(Some(search_id));
                 }
             }
@@ -193,95 +240,153 @@ impl Storage {
         Ok(None)
     }
 
+    fn since_cutoff_ts(&self, since_secs: i64) -> Result<String> {
+        let modifier = format!("-{} seconds", since_secs);
+        // SQLite strftime returns NULL if the cutoff predates Julian day 0 (4713 BC);
+        // empty string compares smaller than all RFC3339 timestamps.
+        let cutoff: Option<String> = self.conn().query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)",
+            [&modifier],
+            |r| r.get(0),
+        )?;
+        Ok(cutoff.unwrap_or_default())
+    }
+
     /// Aggregates local usage metrics and implicit follow-up quality over `since_spec`.
     pub fn usage_summary(&self, since_spec: &str) -> Result<UsageSummary> {
         let since_secs = parse_since_seconds(since_spec)?;
-        let (where_clause, bind_param) = since_where_clause(since_secs, "ts", 1, "WHERE");
+        self.usage_summary_with_since_secs(since_spec, since_secs)
+    }
 
-        let sql = format!(
-            "SELECT id, caller_agent, tool_name, query, result_count, latency_ms,
-                    candidates_json, target_event_ids, linked_search_id
+    pub(crate) fn usage_summary_with_since_secs(
+        &self,
+        since_spec: &str,
+        since_secs: Option<i64>,
+    ) -> Result<UsageSummary> {
+        let cutoff = match since_secs {
+            Some(secs) => Some(self.since_cutoff_ts(secs)?),
+            None => None,
+        };
+
+        let scalars_sql = format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(AVG(CAST(latency_ms AS REAL)), 0.0),
+                COALESCE(SUM(CASE WHEN tool_name IN (?1, ?2) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tool_name IN (?1, ?2) AND result_count = 0 THEN 1 ELSE 0 END), 0),
+                COUNT(CASE
+                    WHEN tool_name IN (?1, ?2)
+                     AND query IS NOT NULL
+                     AND TRIM(query, char(9, 10, 11, 12, 13, 32)) != ''
+                    THEN 1
+                END)
+                - COUNT(DISTINCT CASE
+                    WHEN tool_name IN (?1, ?2)
+                     AND query IS NOT NULL
+                     AND TRIM(query, char(9, 10, 11, 12, 13, 32)) != ''
+                    THEN LOWER(TRIM(query, char(9, 10, 11, 12, 13, 32)))
+                END)
              FROM usage_log
-             {}
-             ORDER BY id ASC",
-            where_clause
+             {}",
+            if cutoff.is_some() {
+                "WHERE ts >= ?3"
+            } else {
+                ""
+            }
         );
-
-        let mut stmt = self.conn().prepare(&sql)?;
-        let rows = match &bind_param {
-            Some(p) => stmt.query([p]),
-            None => stmt.query([]),
-        }?;
-
-        let mut total_calls: i64 = 0;
-        let mut total_latency_ms: i64 = 0;
-        let mut tool_counts: HashMap<String, i64> = HashMap::new();
-        let mut agent_counts: HashMap<String, i64> = HashMap::new();
-
-        let mut search_calls: i64 = 0;
-        let mut zero_result_searches: i64 = 0;
-        let mut seen_queries: HashSet<String> = HashSet::new();
-        let mut repeated_queries: i64 = 0;
-        let mut search_candidates: HashMap<i64, HashMap<i64, usize>> = HashMap::new();
-        let mut best_followup_rank: HashMap<i64, usize> = HashMap::new();
-
-        let mut rows = rows;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let caller_agent: String = row.get(1)?;
-            let tool_name: String = row.get(2)?;
-            let query: Option<String> = row.get(3)?;
-            let result_count: i64 = row.get(4)?;
-            let latency_ms: i64 = row.get(5)?;
-            let candidates_json: Option<String> = row.get(6)?;
-            let target_event_ids_json: Option<String> = row.get(7)?;
-            let linked_search_id: Option<i64> = row.get(8)?;
-
-            total_calls += 1;
-            total_latency_ms += latency_ms;
-            *tool_counts.entry(tool_name.clone()).or_insert(0) += 1;
-            *agent_counts.entry(caller_agent).or_insert(0) += 1;
-
-            if matches!(tool_name.as_str(), TOOL_SEARCH_MEMORY | CLI_TOOL_SEARCH) {
-                search_calls += 1;
-                if result_count == 0 {
-                    zero_result_searches += 1;
+        let mut scalars_stmt = self.conn().prepare(&scalars_sql)?;
+        let map_scalars = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        };
+        let (total_calls, avg_latency_ms, search_calls, zero_result_searches, repeated_queries) =
+            match cutoff.as_deref() {
+                Some(ts) => {
+                    scalars_stmt.query_row(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, ts], map_scalars)?
                 }
-                if let Some(q) = query {
-                    let norm = q.trim().to_ascii_lowercase();
-                    if !norm.is_empty() && !seen_queries.insert(norm) {
-                        repeated_queries += 1;
-                    }
+                None => {
+                    scalars_stmt.query_row(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH], map_scalars)?
                 }
-                if let Some(raw) = candidates_json {
-                    if let Ok(cands) = serde_json::from_str::<Vec<UsageCandidateFeature>>(&raw) {
-                        let rank_map = cands.into_iter().map(|c| (c.event_id, c.rank)).collect();
-                        search_candidates.insert(id, rank_map);
-                    }
-                }
-            }
+            };
 
-            if let Some(search_id) = linked_search_id {
-                if let Some(rank_map) = search_candidates.get(&search_id) {
-                    if let Some(raw_targets) = target_event_ids_json {
-                        if let Ok(targets) = serde_json::from_str::<Vec<i64>>(&raw_targets) {
-                            let min_rank = targets
-                                .iter()
-                                .filter_map(|tid| rank_map.get(tid).copied())
-                                .min();
-                            if let Some(rank) = min_rank {
-                                best_followup_rank
-                                    .entry(search_id)
-                                    .and_modify(|prev| *prev = (*prev).min(rank))
-                                    .or_insert(rank);
-                            }
-                        }
-                    }
-                }
-            }
+        if total_calls == 0 {
+            return Ok(UsageSummary {
+                since: since_spec.to_string(),
+                total_calls: 0,
+                search_calls: 0,
+                zero_result_searches: 0,
+                zero_result_rate: 0.0,
+                repeated_query_rate: 0.0,
+                followed_up_searches: 0,
+                follow_up_rate: 0.0,
+                follow_up_mrr: None,
+                avg_latency_ms: 0.0,
+                calls_by_tool: Vec::new(),
+                calls_by_agent: Vec::new(),
+            });
         }
 
-        let followed_up_searches = best_followup_rank.len() as i64;
+        let where_ts = if cutoff.is_some() {
+            "WHERE ts >= ?1"
+        } else {
+            ""
+        };
+
+        let calls_by_tool = {
+            let sql = format!(
+                "SELECT tool_name, COUNT(*) AS calls
+                 FROM usage_log
+                 {}
+                 GROUP BY tool_name
+                 ORDER BY calls DESC, tool_name ASC",
+                where_ts
+            );
+            let mut stmt = self.conn().prepare(&sql)?;
+            let map_row = |row: &rusqlite::Row<'_>| {
+                Ok(ToolUsageCount {
+                    tool_name: row.get(0)?,
+                    calls: row.get(1)?,
+                })
+            };
+            match cutoff.as_deref() {
+                Some(ts) => stmt.query_map([ts], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+                None => stmt.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            }
+        };
+
+        let calls_by_agent = {
+            let sql = format!(
+                "SELECT caller_agent, COUNT(*) AS calls
+                 FROM usage_log
+                 {}
+                 GROUP BY caller_agent
+                 ORDER BY calls DESC, caller_agent ASC",
+                where_ts
+            );
+            let mut stmt = self.conn().prepare(&sql)?;
+            let map_row = |row: &rusqlite::Row<'_>| {
+                Ok(AgentUsageCount {
+                    caller_agent: row.get(0)?,
+                    calls: row.get(1)?,
+                })
+            };
+            match cutoff.as_deref() {
+                Some(ts) => stmt.query_map([ts], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+                None => stmt.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            }
+        };
+
+        let (followed_up_searches, follow_up_mrr) = if search_calls > 0 {
+            self.compute_followup_mrr(cutoff.as_deref())?
+        } else {
+            (0, None)
+        };
+
         let zero_result_rate = if search_calls > 0 {
             zero_result_searches as f64 / search_calls as f64
         } else {
@@ -297,39 +402,6 @@ impl Storage {
         } else {
             0.0
         };
-        let follow_up_mrr = if followed_up_searches > 0 {
-            let sum: f64 = best_followup_rank
-                .values()
-                .map(|&r| 1.0 / (r as f64 + 1.0))
-                .sum();
-            Some(sum / followed_up_searches as f64)
-        } else {
-            None
-        };
-        let avg_latency_ms = if total_calls > 0 {
-            total_latency_ms as f64 / total_calls as f64
-        } else {
-            0.0
-        };
-
-        let mut calls_by_tool: Vec<ToolUsageCount> = tool_counts
-            .into_iter()
-            .map(|(tool_name, calls)| ToolUsageCount { tool_name, calls })
-            .collect();
-        calls_by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.tool_name.cmp(&b.tool_name)));
-
-        let mut calls_by_agent: Vec<AgentUsageCount> = agent_counts
-            .into_iter()
-            .map(|(caller_agent, calls)| AgentUsageCount {
-                caller_agent,
-                calls,
-            })
-            .collect();
-        calls_by_agent.sort_by(|a, b| {
-            b.calls
-                .cmp(&a.calls)
-                .then(a.caller_agent.cmp(&b.caller_agent))
-        });
 
         Ok(UsageSummary {
             since: since_spec.to_string(),
@@ -346,12 +418,84 @@ impl Storage {
             calls_by_agent,
         })
     }
+
+    fn compute_followup_mrr(&self, cutoff: Option<&str>) -> Result<(i64, Option<f64>)> {
+        // Both follow-up and linked search must lie inside the window so follow_up_rate stays <= 1.0.
+        let time_filter = if cutoff.is_some() {
+            "AND f.ts >= ?3 AND s.ts >= ?3"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT s.id, s.candidates_json, f.target_event_ids
+             FROM usage_log f
+             JOIN usage_log s ON s.id = f.linked_search_id
+             WHERE f.linked_search_id IS NOT NULL
+               AND f.target_event_ids IS NOT NULL
+               AND s.tool_name IN (?1, ?2)
+               AND s.candidates_json IS NOT NULL
+               {}
+             ORDER BY s.id ASC",
+            time_filter
+        );
+
+        let mut stmt = self.conn().prepare(&sql)?;
+        let mut rows = match cutoff {
+            Some(ts) => stmt.query(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, ts])?,
+            None => stmt.query(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH])?,
+        };
+
+        let mut current_search_id: Option<i64> = None;
+        let mut current_cands: Vec<CandidateRank> = Vec::new();
+        let mut current_best_rank: Option<usize> = None;
+        let mut followed_up_searches: i64 = 0;
+        let mut mrr_sum: f64 = 0.0;
+
+        while let Some(row) = rows.next()? {
+            let search_id: i64 = row.get(0)?;
+            if current_search_id != Some(search_id) {
+                if let Some(rank) = current_best_rank.take() {
+                    followed_up_searches += 1;
+                    mrr_sum += 1.0 / (rank as f64 + 1.0);
+                }
+                current_search_id = Some(search_id);
+                let raw_cands: String = row.get(1)?;
+                current_cands = serde_json::from_str(&raw_cands).unwrap_or_default();
+            }
+            if current_cands.is_empty() {
+                continue;
+            }
+            let raw_targets: String = row.get(2)?;
+            if let Ok(targets) = serde_json::from_str::<Vec<i64>>(&raw_targets) {
+                if let Some(rank) = min_matching_rank(&current_cands, &targets) {
+                    current_best_rank = Some(match current_best_rank {
+                        Some(prev) => prev.min(rank),
+                        None => rank,
+                    });
+                }
+            }
+        }
+
+        if let Some(rank) = current_best_rank {
+            followed_up_searches += 1;
+            mrr_sum += 1.0 / (rank as f64 + 1.0);
+        }
+
+        let mrr = if followed_up_searches > 0 {
+            Some(mrr_sum / followed_up_searches as f64)
+        } else {
+            None
+        };
+        Ok((followed_up_searches, mrr))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{EventInput, EventType, Role, SearchQuery, SessionKind, SessionRecord};
+    use crate::domain::{
+        EventInput, EventType, Role, SearchQuery, SessionKind, SessionRecord, TOOL_GET_EVENT_DETAIL,
+    };
     use rusqlite::Connection;
     use tempfile::TempDir;
 
@@ -452,7 +596,7 @@ mod tests {
 
         let second_id = res.hits[1].event_id;
         storage
-            .record_followup_usage("mcp", "get_event_detail", &[second_id], 1, 4)
+            .record_followup_usage("mcp", TOOL_GET_EVENT_DETAIL, &[second_id], 1, 4)
             .unwrap();
 
         let empty_res = SearchResult {
@@ -566,7 +710,7 @@ mod tests {
             .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "SQLite", &res, 5)
             .unwrap();
         storage
-            .record_followup_usage("mcp", "get_event_detail", &[9999], 0, 2)
+            .record_followup_usage("mcp", TOOL_GET_EVENT_DETAIL, &[9999], 0, 2)
             .unwrap();
 
         let summary = storage.usage_summary("7d").unwrap();
@@ -576,7 +720,74 @@ mod tests {
         assert!(summary.follow_up_mrr.is_none());
 
         assert_eq!(parse_since_seconds("  7D ").unwrap(), Some(7 * 86_400));
+        assert!(parse_since_seconds("   ").is_err());
+        assert!(parse_since_seconds("0").is_err());
+        assert!(parse_since_seconds("0h").is_err());
+        assert!(parse_since_seconds("0m").is_err());
         assert!(parse_since_seconds("7x").is_err());
+        assert!(parse_since_seconds("106751991167301d").is_err());
         assert!(parse_since_seconds("999999999999999999999999d").is_err());
+    }
+
+    #[test]
+    fn usage_summary_picks_best_followup_rank_and_handles_window_edges() {
+        let storage = seed_storage();
+        let res = storage
+            .search_with_meta(&SearchQuery {
+                query: "SQLite".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res.hits.len(), 2);
+        let first_id = res.hits[0].event_id;
+        let second_id = res.hits[1].event_id;
+
+        // First search followed up twice: rank 1 then rank 0 -> best rank is 0 (RR = 1.0).
+        storage
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "SQLite", &res, 10)
+            .unwrap();
+        storage
+            .record_followup_usage("mcp", TOOL_GET_EVENT_DETAIL, &[second_id], 1, 2)
+            .unwrap();
+        let many_targets = [9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, first_id];
+        storage
+            .record_followup_usage("mcp", TOOL_GET_EVENT_DETAIL, &many_targets, 1, 3)
+            .unwrap();
+
+        // Second search followed up at rank 1 (RR = 0.5) -> average MRR = (1.0 + 0.5) / 2 = 0.75.
+        let s2 = storage
+            .record_search_usage("cli", CLI_TOOL_SEARCH, "WAL", &res, 20)
+            .unwrap();
+        storage
+            .record_followup_usage("cli", TOOL_GET_EVENT_DETAIL, &[second_id], 1, 5)
+            .unwrap();
+
+        // Search whose timestamp falls outside a 1d window must not be counted even if follow-up is inside.
+        let old_s = storage
+            .record_search_usage("mcp", TOOL_SEARCH_MEMORY, "old", &res, 10)
+            .unwrap();
+        storage
+            .record_followup_usage("mcp", TOOL_GET_EVENT_DETAIL, &[first_id], 1, 2)
+            .unwrap();
+        storage
+            .conn()
+            .execute(
+                "UPDATE usage_log SET ts = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                [old_s],
+            )
+            .unwrap();
+
+        let summary_1d = storage.usage_summary("1d").unwrap();
+        assert_eq!(summary_1d.search_calls, 2);
+        assert_eq!(summary_1d.followed_up_searches, 2);
+        assert!((summary_1d.follow_up_rate - 1.0).abs() < 1e-6);
+        assert!((summary_1d.follow_up_mrr.unwrap() - 0.75).abs() < 1e-6);
+
+        // Huge duration that makes SQLite strftime return NULL still includes all rows.
+        let summary_huge = storage.usage_summary("5000000d").unwrap();
+        assert_eq!(summary_huge.search_calls, 3);
+        assert_eq!(summary_huge.followed_up_searches, 3);
+        let _ = s2;
     }
 }
