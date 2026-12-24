@@ -1,10 +1,10 @@
-use crate::config::Config;
-use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
-use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
 use super::{
     derive_session_title, format_tool_call, is_self_memory_result, is_self_memory_tool,
     maybe_redact, StoreSyncOutcome, SyncDeadline, AGENT_OPENCODE,
 };
+use crate::config::Config;
+use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
+use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
 use crate::storage::writer::CursorRecord;
 use crate::storage::Storage;
 use crate::text::{normalize_cross_os_path, normalize_newlines};
@@ -580,8 +580,7 @@ fn parse_session(
                 false
             }
         }) || (!has_text_parts
-            && extract_text_content(&data)
-                .is_some_and(|raw| has_non_empty_normalized_text(&raw)));
+            && extract_text_content(&data).is_some_and(|raw| has_non_empty_normalized_text(&raw)));
 
         for (part, pd) in &parsed_parts {
             if part.kind.eq_ignore_ascii_case(PART_TYPE_REASONING) {
@@ -941,9 +940,7 @@ fn is_internal_system_notice(data: &Value, norm_text: &str) -> bool {
     {
         return true;
     }
-    norm_text
-        .trim_start()
-        .starts_with(INTERNAL_NOTICE_PREFIX)
+    norm_text.trim_start().starts_with(INTERNAL_NOTICE_PREFIX)
 }
 
 fn source_location(db_path: &str, message_id: &str, ordinal: i64, kind: SourceKind) -> String {
@@ -1148,12 +1145,7 @@ mod tests {
 
     #[test]
     fn source_location_round_trip_marker() {
-        let src = source_location(
-            "/tmp/opencode.db",
-            "msg_abc",
-            2,
-            SourceKind::ToolResult,
-        );
+        let src = source_location("/tmp/opencode.db", "msg_abc", 2, SourceKind::ToolResult);
         assert!(is_opencode_source(&src));
         assert!(src.starts_with("/tmp/opencode.db#opencode-message=msg_abc"));
         assert!(src.ends_with("&ordinal=2&kind=tool_result"));
@@ -1256,8 +1248,8 @@ mod tests {
     }
 
     #[test]
-    fn assistant_message_level_text_receives_metadata_instead_of_thinking_and_normalizes_timestamps()
-    {
+    fn assistant_message_level_text_receives_metadata_instead_of_thinking_and_normalizes_timestamps(
+    ) {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             r#"

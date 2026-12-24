@@ -306,12 +306,12 @@ impl Storage {
         };
         let (total_calls, avg_latency_ms, search_calls, zero_result_searches, repeated_queries) =
             match cutoff.as_deref() {
-                Some(ts) => {
-                    scalars_stmt.query_row(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, ts], map_scalars)?
-                }
-                None => {
-                    scalars_stmt.query_row(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH], map_scalars)?
-                }
+                Some(ts) => scalars_stmt.query_row(
+                    params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH, ts],
+                    map_scalars,
+                )?,
+                None => scalars_stmt
+                    .query_row(params![TOOL_SEARCH_MEMORY, CLI_TOOL_SEARCH], map_scalars)?,
             };
 
         if total_calls == 0 {
@@ -354,8 +354,12 @@ impl Storage {
                 })
             };
             match cutoff.as_deref() {
-                Some(ts) => stmt.query_map([ts], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
-                None => stmt.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+                Some(ts) => stmt
+                    .query_map([ts], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                None => stmt
+                    .query_map([], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
             }
         };
 
@@ -376,8 +380,12 @@ impl Storage {
                 })
             };
             match cutoff.as_deref() {
-                Some(ts) => stmt.query_map([ts], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
-                None => stmt.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+                Some(ts) => stmt
+                    .query_map([ts], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                None => stmt
+                    .query_map([], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
             }
         };
 

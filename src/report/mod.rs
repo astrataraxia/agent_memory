@@ -139,7 +139,8 @@ mod tests {
     #[test]
     fn build_and_render_report_escapes_script_tags_and_aggregates_metrics() {
         let mut storage = Storage::open_in_memory().unwrap();
-        let hazardous_title = "Report <!-- comment --> </script><script>alert(1)</script>\u{2028}\u{2029} test";
+        let hazardous_title =
+            "Report <!-- comment --> </script><script>alert(1)</script>\u{2028}\u{2029} test";
         let session = SessionRecord {
             session_id: "sess-rpt-1".into(),
             source_agent: "antigravity".into(),
@@ -202,7 +203,10 @@ mod tests {
         assert!(!embedded.contains('\u{2029}'));
 
         let parsed: serde_json::Value = serde_json::from_str(embedded).unwrap();
-        assert_eq!(parsed["sessions"][0]["title"].as_str(), Some(hazardous_title));
+        assert_eq!(
+            parsed["sessions"][0]["title"].as_str(),
+            Some(hazardous_title)
+        );
 
         let bad_opts = ReportOptions {
             since: "0d".into(),

@@ -185,8 +185,8 @@ pub fn default_antigravity_home() -> PathBuf {
 }
 
 pub fn default_opencode_home() -> PathBuf {
-    let base = dirs::data_local_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")));
+    let base =
+        dirs::data_local_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")));
     match base {
         Some(dir) => dir.join(OPENCODE_DIR_NAME),
         None => PathBuf::from(OPENCODE_DIR_NAME),
@@ -278,8 +278,7 @@ exclude_sessions = ["s1"]
 
         let cfg_path = f.path().to_string_lossy().into_owned();
 
-        let env_file: HashMap<&str, String> =
-            HashMap::from([(ENV_CONFIG_PATH, cfg_path.clone())]);
+        let env_file: HashMap<&str, String> = HashMap::from([(ENV_CONFIG_PATH, cfg_path.clone())]);
         let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
         assert_eq!(c1.db_path, PathBuf::from("file_db.sqlite"));
         assert_eq!(c1.antigravity_home, PathBuf::from("file_ag"));
@@ -345,8 +344,7 @@ exclude_sessions = ["s1"]
         writeln!(f, "usage_metrics = false").unwrap();
         let cfg_path = f.path().to_string_lossy().into_owned();
 
-        let env_file: HashMap<&str, String> =
-            HashMap::from([(ENV_CONFIG_PATH, cfg_path.clone())]);
+        let env_file: HashMap<&str, String> = HashMap::from([(ENV_CONFIG_PATH, cfg_path.clone())]);
         let c1 = Config::load_with_env(None, None, |k| env_file.get(k).cloned()).unwrap();
         assert!(!c1.usage_metrics);
 

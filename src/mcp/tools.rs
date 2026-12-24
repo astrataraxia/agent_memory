@@ -818,9 +818,18 @@ mod tests {
 
     #[test]
     fn max_per_session_clamps_to_schema_cap_and_handles_zero_and_defaults() {
-        assert_eq!(parse_max_per_session(&json!({})), Some(DEFAULT_MAX_PER_SESSION));
-        assert_eq!(parse_max_per_session(&json!({ "max_per_session": 0 })), None);
-        assert_eq!(parse_max_per_session(&json!({ "max_per_session": 12 })), Some(12));
+        assert_eq!(
+            parse_max_per_session(&json!({})),
+            Some(DEFAULT_MAX_PER_SESSION)
+        );
+        assert_eq!(
+            parse_max_per_session(&json!({ "max_per_session": 0 })),
+            None
+        );
+        assert_eq!(
+            parse_max_per_session(&json!({ "max_per_session": 12 })),
+            Some(12)
+        );
         assert_eq!(
             parse_max_per_session(&json!({ "max_per_session": 999 })),
             Some(MAX_PER_SESSION_CAP)

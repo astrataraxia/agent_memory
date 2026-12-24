@@ -393,8 +393,7 @@ fn value_ref_to_json(val: ValueRef<'_>, max_cell_chars: usize) -> Value {
                 None => Value::String(s.into_owned()),
                 Some((byte_idx, _)) => {
                     let prefix = &s[..byte_idx];
-                    let mut out =
-                        String::with_capacity(prefix.len() + CELL_TRUNCATED_SUFFIX.len());
+                    let mut out = String::with_capacity(prefix.len() + CELL_TRUNCATED_SUFFIX.len());
                     out.push_str(prefix);
                     out.push_str(CELL_TRUNCATED_SUFFIX);
                     Value::String(out)

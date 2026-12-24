@@ -569,13 +569,8 @@ fn sync_single_file(
             let cursor = {
                 let inner = reader.get_mut();
                 let saved_pos = inner.stream_position()?;
-                let cursor = build_cursor_record(
-                    inner,
-                    file,
-                    file_key,
-                    current_offset,
-                    current_line,
-                )?;
+                let cursor =
+                    build_cursor_record(inner, file, file_key, current_offset, current_line)?;
                 inner.seek(SeekFrom::Start(saved_pos))?;
                 cursor
             };
@@ -594,13 +589,7 @@ fn sync_single_file(
 
     if !stopped_by_budget {
         let mut inner = reader.into_inner();
-        let cursor = build_cursor_record(
-            &mut inner,
-            file,
-            file_key,
-            current_offset,
-            current_line,
-        )?;
+        let cursor = build_cursor_record(&mut inner, file, file_key, current_offset, current_line)?;
         let res = storage.write_batch(merged_session.as_ref(), &pending_events, Some(&cursor))?;
         total_inserted += res.inserted;
         total_skipped += res.skipped;
@@ -875,8 +864,14 @@ mod tests {
     #[test]
     fn is_self_memory_tool_handles_case_separators_and_unicode() {
         assert!(is_self_memory_tool("SEARCH_MEMORY", &Value::Null));
-        assert!(is_self_memory_tool("MCP__Agent-Memory__Query_SQL", &Value::Null));
-        assert!(!is_self_memory_tool("mcp__postgres__query_sql", &Value::Null));
+        assert!(is_self_memory_tool(
+            "MCP__Agent-Memory__Query_SQL",
+            &Value::Null
+        ));
+        assert!(!is_self_memory_tool(
+            "mcp__postgres__query_sql",
+            &Value::Null
+        ));
         assert!(!is_self_memory_tool("한글_search_tool", &Value::Null));
         assert!(is_self_memory_tool(
             "CALL_MCP_TOOL",

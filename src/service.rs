@@ -145,7 +145,7 @@ impl<'a> MemoryService<'a> {
         let t0 = Instant::now();
         let per_item_limit = (total_budget.clamp(MIN_BATCH_DETAIL_BUDGET, MAX_BATCH_DETAIL_BUDGET)
             / ids.len())
-            .max(MIN_BATCH_PER_ITEM_CHARS);
+        .max(MIN_BATCH_PER_ITEM_CHARS);
         let rows = self.storage.get_events_by_ids(ids)?;
         let mut items = Vec::with_capacity(ids.len());
         let mut found_count = 0usize;

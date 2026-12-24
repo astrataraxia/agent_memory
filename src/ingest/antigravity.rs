@@ -1,10 +1,10 @@
-use crate::config::Config;
-use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
-use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
 use super::{
     derive_session_title, format_tool_call, is_self_memory_result, is_self_memory_tool,
     maybe_redact, DiscoveredFile, ParseOutcome, AGENT_ANTIGRAVITY, FALLBACK_TIMESTAMP,
 };
+use crate::config::Config;
+use crate::domain::{EventInput, EventType, Role, SessionKind, SessionRecord};
+use crate::ingest::truncate::{strip_base64_noise, truncate_head_tail};
 use crate::text::{extract_project_dir_cross_os, normalize_newlines};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -293,15 +293,13 @@ impl AntigravityAdapter {
             _ => {
                 if let Some(raw_content) = record.content.as_deref() {
                     let norm_raw = normalize_newlines_cow(raw_content);
-                    let subagent_meta = if is_subagent_system_step(
-                        step_index,
-                        step_type,
-                        record.source.as_deref(),
-                    ) {
-                        parse_subagent_system_message(&norm_raw)
-                    } else {
-                        None
-                    };
+                    let subagent_meta =
+                        if is_subagent_system_step(step_index, step_type, record.source.as_deref())
+                        {
+                            parse_subagent_system_message(&norm_raw)
+                        } else {
+                            None
+                        };
 
                     if let Some(sub_meta) = subagent_meta {
                         inferred_kind = Some(SessionKind::Subagent);
@@ -887,10 +885,19 @@ mod tests {
         assert_eq!(out.events[0].seq, i64::MAX);
         assert_eq!(out.events[0].timestamp, FALLBACK_TIMESTAMP);
 
-        assert_eq!(strip_tool_timestamps_normalized("Created At: a\nCompleted At: b\n"), "");
+        assert_eq!(
+            strip_tool_timestamps_normalized("Created At: a\nCompleted At: b\n"),
+            ""
+        );
         assert_eq!(strip_tool_timestamps_normalized("Created At: a"), "");
-        assert_eq!(strip_tool_timestamps_normalized("Created At: a\nOK\n"), "OK");
+        assert_eq!(
+            strip_tool_timestamps_normalized("Created At: a\nOK\n"),
+            "OK"
+        );
         assert_eq!(strip_tool_timestamps_normalized("OK\nline2\n"), "OK\nline2");
-        assert_eq!(strip_tool_timestamps_normalized("Created At: a\n\n\n"), "\n");
+        assert_eq!(
+            strip_tool_timestamps_normalized("Created At: a\n\n\n"),
+            "\n"
+        );
     }
 }

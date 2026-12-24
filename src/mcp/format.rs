@@ -127,12 +127,9 @@ pub fn format_search_compact(
 }
 
 pub fn format_context_compact(ctx: &SessionContextResult) -> String {
-    let est_cap = ctx
-        .events
-        .iter()
-        .fold(128usize, |acc, ev| {
-            acc.saturating_add(ev.content.len()).saturating_add(64)
-        });
+    let est_cap = ctx.events.iter().fold(128usize, |acc, ev| {
+        acc.saturating_add(ev.content.len()).saturating_add(64)
+    });
     let mut out = String::with_capacity(est_cap);
     let title = ctx.session.title.as_deref().unwrap_or(UNTITLED_SESSION);
     let budget_note = if ctx.truncated_by_budget {
@@ -630,10 +627,19 @@ mod tests {
 
     #[test]
     fn utf8_helpers_and_whitespace_sql_cells_preserve_boundaries() {
-        assert_eq!(format!("{}", ShortTs("2026-12-07T08:30:45Z")), "2026-12-07 08:30");
-        assert_eq!(format!("{}", ShortTs("2026-12-07 08:30:45Z")), "2026-12-07 08:30:45Z");
+        assert_eq!(
+            format!("{}", ShortTs("2026-12-07T08:30:45Z")),
+            "2026-12-07 08:30"
+        );
+        assert_eq!(
+            format!("{}", ShortTs("2026-12-07 08:30:45Z")),
+            "2026-12-07 08:30:45Z"
+        );
         assert_eq!(format!("{}", ShortTs("short")), "short");
-        assert_eq!(format!("{}", ShortTs("가나다라마바사아자차T오전12시34분")), "가나다라마바사아자차 오전12시");
+        assert_eq!(
+            format!("{}", ShortTs("가나다라마바사아자차T오전12시34분")),
+            "가나다라마바사아자차 오전12시"
+        );
         assert_eq!(short_id_slice("가나다라마바사아자차"), "가나다라마바사아");
         assert_eq!(short_id_slice("short"), "short");
 

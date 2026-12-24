@@ -27,34 +27,13 @@ const RULE_SPECS: &[(&str, &str)] = &[
         r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
         REDACTED_GITHUB_TOKEN,
     ),
-    (
-        r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
-        REDACTED_GITHUB_TOKEN,
-    ),
-    (
-        r"\bglpat-[A-Za-z0-9_-]{20,}\b",
-        "[REDACTED_GITLAB_TOKEN]",
-    ),
-    (
-        r"\bnpm_[A-Za-z0-9]{20,}\b",
-        "[REDACTED_NPM_TOKEN]",
-    ),
-    (
-        r"\bpypi-[A-Za-z0-9_-]{20,}\b",
-        "[REDACTED_PYPI_TOKEN]",
-    ),
-    (
-        r"\bhf_[A-Za-z0-9]{20,}\b",
-        "[REDACTED_HF_TOKEN]",
-    ),
-    (
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-        "[REDACTED_AWS_KEY]",
-    ),
-    (
-        r"\bAIza[0-9A-Za-z_-]{35}\b",
-        "[REDACTED_GOOGLE_API_KEY]",
-    ),
+    (r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", REDACTED_GITHUB_TOKEN),
+    (r"\bglpat-[A-Za-z0-9_-]{20,}\b", "[REDACTED_GITLAB_TOKEN]"),
+    (r"\bnpm_[A-Za-z0-9]{20,}\b", "[REDACTED_NPM_TOKEN]"),
+    (r"\bpypi-[A-Za-z0-9_-]{20,}\b", "[REDACTED_PYPI_TOKEN]"),
+    (r"\bhf_[A-Za-z0-9]{20,}\b", "[REDACTED_HF_TOKEN]"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[REDACTED_AWS_KEY]"),
+    (r"\bAIza[0-9A-Za-z_-]{35}\b", "[REDACTED_GOOGLE_API_KEY]"),
     (
         r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
         "[REDACTED_SLACK_TOKEN]",
@@ -277,7 +256,10 @@ mod tests {
         assert_eq!(redact_secrets(dotted), dotted);
 
         let real = "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Njc4OTA=";
-        assert_eq!(redact_secrets(real), "Authorization: Basic [REDACTED_TOKEN]");
+        assert_eq!(
+            redact_secrets(real),
+            "Authorization: Basic [REDACTED_TOKEN]"
+        );
 
         let bearer = "Authorization: Bearer abcdef123456.ghijkl789012_mnopqr";
         assert_eq!(

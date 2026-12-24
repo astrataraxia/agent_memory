@@ -24,7 +24,8 @@ const EVENT_SELECT_COLUMNS: &str = "e.id, e.session_id, s.source_agent, e.extern
                         e.role, e.event_type, e.tool_name, e.content, e.content_size,
                         e.truncated, e.source_file, e.source_line, e.source_byte_offset, e.metadata_json";
 
-const SEARCH_SELECT_PREFIX: &str = "SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
+const SEARCH_SELECT_PREFIX: &str =
+    "SELECT e.id, e.session_id, s.source_agent, s.session_kind, s.parent_session_id,
                         s.title, s.project_path,
                         e.timestamp, e.role, e.event_type, e.tool_name,
                         e.content AS raw_content,
@@ -158,7 +159,10 @@ impl Storage {
 
     pub fn search_with_meta(&self, q: &SearchQuery) -> Result<SearchResult> {
         let filtered_session_ids = normalize_session_ids(q.session_ids.as_deref());
-        if filtered_session_ids.as_deref().is_some_and(|s| s.is_empty()) {
+        if filtered_session_ids
+            .as_deref()
+            .is_some_and(|s| s.is_empty())
+        {
             return Ok(SearchResult {
                 hits: Vec::new(),
                 relaxed_or: false,
@@ -352,7 +356,9 @@ impl Storage {
              JOIN sessions s ON s.session_id = e.session_id
              WHERE e.id = ?1"
         ))?;
-        let row = stmt.query_row(params![event_id], map_event_row).optional()?;
+        let row = stmt
+            .query_row(params![event_id], map_event_row)
+            .optional()?;
         Ok(row)
     }
 
@@ -559,7 +565,10 @@ impl Storage {
 
     pub fn list_sessions(&self, q: &ListSessionsQuery) -> Result<Vec<SessionSummary>> {
         let filtered_session_ids = normalize_session_ids(q.session_ids.as_deref());
-        if filtered_session_ids.as_deref().is_some_and(|s| s.is_empty()) {
+        if filtered_session_ids
+            .as_deref()
+            .is_some_and(|s| s.is_empty())
+        {
             return Ok(Vec::new());
         }
         let session_id_filter = filtered_session_ids.as_deref().unwrap_or(&[]);
@@ -1784,10 +1793,7 @@ mod tests {
             slice_chars_one_pass("한글abc", 1, 2),
             ("글a".to_string(), 2, 5)
         );
-        assert_eq!(
-            slice_chars_one_pass("한글abc", 2, 0),
-            (String::new(), 0, 5)
-        );
+        assert_eq!(slice_chars_one_pass("한글abc", 2, 0), (String::new(), 0, 5));
         assert_eq!(
             slice_chars_one_pass("한글abc", 99, 10),
             (String::new(), 0, 5)
@@ -2259,7 +2265,10 @@ mod tests {
                 .and_then(|c| c.bm25)
         };
         assert_eq!(single.hits.len(), 4);
-        assert!(bm25_of(&single, 1).is_none(), "failed mixed branch leaked bm25");
+        assert!(
+            bm25_of(&single, 1).is_none(),
+            "failed mixed branch leaked bm25"
+        );
         assert!(bm25_of(&single, 2).is_none());
         assert!(bm25_of(&single, 3).is_some());
         assert!(

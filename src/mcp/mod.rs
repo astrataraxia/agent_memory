@@ -255,10 +255,7 @@ pub fn handle_request_with_coordinator(
             Some(json_rpc_result(req_id, result))
         }
         "tools/call" => {
-            let Some(name) = params
-                .and_then(|p| p.get("name"))
-                .and_then(Value::as_str)
-            else {
+            let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
                 return Some(json_rpc_error(
                     req_id,
                     ERR_INVALID_PARAMS,
@@ -277,13 +274,8 @@ pub fn handle_request_with_coordinator(
                 None => &Value::Null,
             };
 
-            match tools::call_tool_formatted_with_coordinator(
-                storage,
-                cfg,
-                coordinator,
-                name,
-                args,
-            ) {
+            match tools::call_tool_formatted_with_coordinator(storage, cfg, coordinator, name, args)
+            {
                 Ok(text) => {
                     let result = json!({
                         "content": [

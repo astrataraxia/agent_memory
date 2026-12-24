@@ -514,7 +514,9 @@ mod tests {
     fn bulk_excluded_and_cursors_support_chunking_and_dedup() {
         let mut storage = Storage::open_in_memory().unwrap();
         storage.delete_session("ex-1", true, None).unwrap();
-        storage.delete_session("ex-2", true, Some("privacy")).unwrap();
+        storage
+            .delete_session("ex-2", true, Some("privacy"))
+            .unwrap();
         let excluded = storage.get_excluded_sessions().unwrap();
         assert_eq!(excluded.len(), 2);
         assert!(excluded.contains("ex-1"));
