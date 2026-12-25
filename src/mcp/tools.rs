@@ -97,12 +97,28 @@ impl SyncCoordinator {
     }
 }
 
+fn read_only_tool(name: &str, title: &str, description: &str, input_schema: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
+}
+
 pub fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": TOOL_SEARCH_MEMORY,
-            "description": "Step 1: Search past local agent conversations and raw event logs using SQLite FTS5 (native Korean trigram + short-token fallback). Supports quoted phrases, explicit uppercase OR branches, -term negation, and automatic OR fallback when multi-term AND returns 0 hits. Returns a compact index with event IDs and ~Nt token estimates; follow up with get_session_context or get_event_detail.",
-            "inputSchema": {
+    Value::Array(vec![
+        read_only_tool(
+            TOOL_SEARCH_MEMORY,
+            "Search Memory",
+            "Step 1: Search past local agent conversations and raw event logs using SQLite FTS5 (native Korean trigram + short-token fallback). Supports quoted phrases, explicit uppercase OR branches, -term negation, and automatic OR fallback when multi-term AND returns 0 hits. Returns a compact index with event IDs and ~Nt token estimates; follow up with get_session_context or get_event_detail.",
+            json!({
                 "type": "object",
                 "properties": {
                     "query": {
@@ -185,12 +201,13 @@ pub fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["query"]
-            }
-        },
-        {
-            "name": TOOL_GET_SESSION_CONTEXT,
-            "description": "Step 2: Retrieve the surrounding conversation flow (before and after events) around a specific event_id found via search_memory.",
-            "inputSchema": {
+            }),
+        ),
+        read_only_tool(
+            TOOL_GET_SESSION_CONTEXT,
+            "Get Session Context",
+            "Step 2: Retrieve the surrounding conversation flow (before and after events) around a specific event_id found via search_memory.",
+            json!({
                 "type": "object",
                 "properties": {
                     "event_id": {
@@ -226,12 +243,13 @@ pub fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["event_id"]
-            }
-        },
-        {
-            "name": TOOL_GET_EVENT_DETAIL,
-            "description": "Step 3: Read full content for one event_id (with pagination) or a batch of event_ids (with fair per-record budgeting). Set full=true to read untruncated tool_result text from the original local transcript file.",
-            "inputSchema": {
+            }),
+        ),
+        read_only_tool(
+            TOOL_GET_EVENT_DETAIL,
+            "Get Event Detail",
+            "Step 3: Read full content for one event_id (with pagination) or a batch of event_ids (with fair per-record budgeting). Set full=true to read untruncated tool_result text from the original local transcript file.",
+            json!({
                 "type": "object",
                 "properties": {
                     "event_id": {
@@ -270,12 +288,13 @@ pub fn tool_definitions() -> Value {
                         "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
                     }
                 }
-            }
-        },
-        {
-            "name": TOOL_LIST_RECENT_SESSIONS,
-            "description": "List recent conversation sessions ordered by latest activity, useful for resuming prior work or browsing history.",
-            "inputSchema": {
+            }),
+        ),
+        read_only_tool(
+            TOOL_LIST_RECENT_SESSIONS,
+            "List Recent Sessions",
+            "List recent conversation sessions ordered by latest activity, useful for resuming prior work or browsing history.",
+            json!({
                 "type": "object",
                 "properties": {
                     "project": {
@@ -323,12 +342,13 @@ pub fn tool_definitions() -> Value {
                         "description": "Output format: 'compact' (default, token-efficient nonce-framed text) or 'json'."
                     }
                 }
-            }
-        },
-        {
-            "name": TOOL_QUERY_SQL,
-            "description": "Run a single read-only SQLite query (SELECT/WITH/EXPLAIN SELECT) over the raw event log database for aggregations, multi-filter exploration, timeline analysis, or FTS5 joins. Tables: sessions(session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at), events(id, session_id, external_id, seq, timestamp, role, event_type, tool_name, content, content_size, truncated, source_file, source_line, source_byte_offset, metadata_json), events_fts(content) [FTS5 trigram, rowid=events.id], usage_log(id, ts, caller_agent, tool_name, query, result_count, latency_ms, relaxed_or). Enforces SQLITE_OPEN_READ_ONLY, PRAGMA query_only=ON, row cap, and timeout.",
-            "inputSchema": {
+            }),
+        ),
+        read_only_tool(
+            TOOL_QUERY_SQL,
+            "Query Memory SQL",
+            "Run a single read-only SQLite query (SELECT/WITH/EXPLAIN SELECT) over the raw event log database for aggregations, multi-filter exploration, timeline analysis, or FTS5 joins. Tables: sessions(session_id, source_agent, session_kind, parent_session_id, project_path, title, started_at, updated_at), events(id, session_id, external_id, seq, timestamp, role, event_type, tool_name, content, content_size, truncated, source_file, source_line, source_byte_offset, metadata_json), events_fts(content) [FTS5 trigram, rowid=events.id], usage_log(id, ts, caller_agent, tool_name, query, result_count, latency_ms, relaxed_or). Enforces SQLITE_OPEN_READ_ONLY, PRAGMA query_only=ON, row cap, and timeout.",
+            json!({
                 "type": "object",
                 "properties": {
                     "sql": {
@@ -357,8 +377,8 @@ pub fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["sql"]
-            }
-        }
+            }),
+        ),
     ])
 }
 

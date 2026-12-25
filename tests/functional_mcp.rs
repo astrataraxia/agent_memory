@@ -312,7 +312,16 @@ fn mcp_subprocess_stdio_contract_and_parse_error() {
     assert_eq!(lines[1]["id"], 1);
     assert_eq!(lines[1]["result"]["serverInfo"]["name"], "agent-memory");
     assert_eq!(lines[2]["id"], 2);
-    assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 5);
+    let tools = lines[2]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    for tool in tools {
+        let annotations = &tool["annotations"];
+        assert!(annotations["title"].as_str().is_some_and(|t| !t.is_empty()));
+        assert_eq!(annotations["readOnlyHint"], true);
+        assert_eq!(annotations["destructiveHint"], false);
+        assert_eq!(annotations["idempotentHint"], true);
+        assert_eq!(annotations["openWorldHint"], false);
+    }
     assert_eq!(lines[3]["id"], 3);
     assert_eq!(lines[3]["result"]["isError"], false);
     let text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
